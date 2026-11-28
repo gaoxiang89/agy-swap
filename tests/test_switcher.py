@@ -527,6 +527,86 @@ class SyncTest(SwitcherTestCase):
         self.assertEqual(result["source"], "backup:bob@example.com")
 
 
+class FileOnlyTest(SwitcherTestCase):
+    def setUp(self):
+        super().setUp()
+        file_only = mock.patch.dict("os.environ", {"AGYSWAP_DISABLE_KEYRING": "1"})
+        file_only.start()
+        self.addCleanup(file_only.stop)
+        self.sw = AgySwitcher()
+        self.alice = make_token("alice@example.com", expiry=time.time() + 3600)
+        self.bob = make_token("bob@example.com", expiry=time.time() + 7200)
+        for token in (self.alice, self.bob):
+            credentials.atomic_write(paths.SSH_TOKEN_PATH, token)
+            self.sw.add_current()
+        self.sw.switch("1")
+
+    def test_primary_controls_status_and_rotation_even_if_other_file_is_newer(self):
+        credentials.atomic_write(paths.TOKEN_PATH, self.bob)
+        self.assertEqual(self.sw.status()["active"], "alice@example.com")
+        self.sw.add_sources()
+        self.assertEqual(self.sw._load_sequence().active_email, "alice@example.com")
+        self.assertEqual(self.sw.switch()["active"], "bob@example.com")
+
+    def test_primary_write_failure_leaves_registry_and_copies_unchanged(self):
+        before = {path: path.read_bytes() for path in (
+            paths.SSH_TOKEN_PATH, paths.TOKEN_PATH, paths.SSH_TOKEN_MIRROR, paths.SEQUENCE_FILE
+        )}
+        original = credentials.atomic_write
+
+        def fail_primary(path, *args, **kwargs):
+            if path == paths.SSH_TOKEN_PATH:
+                raise PermissionError("shared file is unwritable")
+            return original(path, *args, **kwargs)
+
+        with mock.patch.object(credentials, "atomic_write", side_effect=fail_primary):
+            with self.assertRaisesRegex(AgyError, "Could not write the primary token"):
+                self.sw.switch("2")
+        for path, contents in before.items():
+            self.assertEqual(path.read_bytes(), contents, str(path))
+
+    def test_reselecting_the_current_account_preserves_its_refreshed_token(self):
+        refreshed = make_token("alice@example.com", expiry=time.time() + 8000, access="fresh")
+        credentials.atomic_write(paths.SSH_TOKEN_PATH, refreshed)
+        self.sw.switch("1")
+        self.assertEqual(credentials.read_wrapped_token(paths.SSH_TOKEN_PATH), refreshed)
+
+    def test_switch_uses_a_fresher_isolated_token(self):
+        refreshed = make_token("bob@example.com", expiry=time.time() + 8000, access="fresh")
+        credentials.write_profile_token(self.sw.profile_dir("2"), refreshed)
+        self.sw.switch("2")
+        self.assertEqual(credentials.read_wrapped_token(paths.SSH_TOKEN_PATH), refreshed)
+
+    def test_recovery_prefers_account_identity_to_expiry_and_repairs_invalid_utf8(self):
+        paths.SSH_TOKEN_PATH.write_bytes(b"\xff")
+        credentials.atomic_write(paths.TOKEN_PATH, self.bob)
+        credentials.write_token_mirror(self.bob)
+        result = self.sw.sync(if_missing=True)
+        self.assertEqual(result["email"], "alice@example.com")
+        self.assertEqual(credentials.read_wrapped_token(paths.SSH_TOKEN_PATH), self.alice)
+
+    def test_recovery_without_a_known_account_rejects_conflicting_sources(self):
+        paths.SEQUENCE_FILE.unlink()
+        paths.SSH_TOKEN_PATH.unlink()
+        credentials.atomic_write(paths.TOKEN_PATH, self.bob)
+        with self.assertRaisesRegex(AgyError, "sources disagree"):
+            self.sw.sync(if_missing=True)
+        self.assertFalse(paths.SSH_TOKEN_PATH.exists())
+
+    def test_recovery_preserves_primary_created_after_final_check(self):
+        paths.SSH_TOKEN_PATH.unlink()
+        original = credentials.os.link
+
+        def recreate_primary(staging, target):
+            credentials.atomic_write(target, self.bob)
+            original(staging, target)
+
+        with mock.patch.object(credentials.os, "link", side_effect=recreate_primary):
+            self.assertEqual(self.sw.sync(if_missing=True)["status"], "present")
+        self.assertEqual(credentials.read_wrapped_token(paths.SSH_TOKEN_PATH), self.bob)
+        self.assertEqual(self.sw._load_sequence().active_email, "alice@example.com")
+
+
 class RemoveTest(SwitcherTestCase):
     def test_remove_drops_registry_and_backup(self):
         self.set_live_token("alice@example.com")
@@ -686,11 +766,23 @@ class ProfileTest(SwitcherTestCase):
         refreshed = make_token("fresh@example.com", expiry=time.time() + 7200)
         self._profile_token(profile).write_text(refreshed, encoding="utf-8")
 
-        sw.prepare_profile("1")
+        with mock.patch.object(credentials, "write_profile_token") as rewrite:
+            sw.prepare_profile("1")
+        rewrite.assert_not_called()
         backup = credentials.read_token_backup(
             account.credential_number, account.email
         )
         self.assertGreater(credentials.token_expiry(backup), time.time() + 7000)
+
+    def test_prepare_can_adopt_a_new_refresh_grant_after_relogin(self):
+        account = self._add("owner@example.com", expiry=time.time() + 3600)
+        sw = AgySwitcher()
+        profile = Path(sw.prepare_profile("1")["profile"])
+        refreshed = json.loads(make_token(account.email, expiry=time.time() + 7200))
+        refreshed["token"]["refresh_token"] = "new-grant"
+        credentials.save_token_backup(account.credential_number, account.email, json.dumps(refreshed))
+        sw.prepare_profile("1")
+        self.assertEqual(credentials.refresh_token(credentials.read_profile_token(profile)), "new-grant")
 
     def test_email_punctuation_cannot_make_two_accounts_share_a_profile(self):
         first = self._add("first.last@example.com")

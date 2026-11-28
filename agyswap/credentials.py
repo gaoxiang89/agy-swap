@@ -31,7 +31,6 @@ from __future__ import annotations
 import base64
 import ctypes
 import ctypes.wintypes as wintypes
-import getpass
 import json
 import os
 import shutil
@@ -117,8 +116,8 @@ def ensure_token_document(text: Optional[str]) -> Optional[str]:
     * a bare credential object (``{"access_token": ...}``), which older builds
       and some tools write.
 
-    1.5.x rejects the bare shape when it reads its file store, so wrap it.
-    Already-wrapped documents are returned untouched, byte for byte.
+    1.5.x requires the envelope and an authentication method in its file store.
+    Already-valid documents are returned untouched, byte for byte.
     """
     if not looks_like_token(text):
         return None
@@ -128,11 +127,13 @@ def ensure_token_document(text: Optional[str]) -> Optional[str]:
         return None
     if not isinstance(parsed, dict):
         return None
+    auth_method = parsed.get("auth_method")
     if isinstance(parsed.get("token"), dict):
-        return text
+        if isinstance(auth_method, str) and auth_method:
+            return text
+        return json.dumps({**parsed, "auth_method": "consumer"})
 
     reserved = {"auth_method", "id_token_email"}
-    auth_method = parsed.get("auth_method")
     document: dict = {
         "token": {
             key: value for key, value in parsed.items() if key not in reserved
@@ -147,21 +148,23 @@ def ensure_token_document(text: Optional[str]) -> Optional[str]:
     return json.dumps(document)
 
 
-def has_wrapped_token(path: Path) -> bool:
-    """True when ``path`` holds a wrapped token document agy 1.5.x accepts."""
+def read_wrapped_token(path: Path) -> Optional[str]:
+    """Read a credential in agy's file format, ignoring unreadable files."""
     try:
-        if not path.is_file():
-            return False
         text = path.read_text(encoding="utf-8")
-    except OSError:
-        return False
+    except (OSError, UnicodeError):
+        return None
     if not looks_like_token(text):
-        return False
-    try:
-        parsed = json.loads(text)
-    except (json.JSONDecodeError, ValueError):
-        return False
-    return isinstance(parsed, dict) and isinstance(parsed.get("token"), dict)
+        return None
+    parsed = json.loads(text)
+    auth_method = parsed.get("auth_method")
+    if isinstance(parsed.get("token"), dict) and isinstance(auth_method, str) and auth_method:
+        return text
+    return None
+
+
+def has_wrapped_token(path: Path) -> bool:
+    return read_wrapped_token(path) is not None
 
 
 def access_token(text: Optional[str]) -> Optional[str]:
@@ -288,44 +291,23 @@ def _replace_with_retry(source: str, target: Path, attempts: int = 6) -> None:
 
 
 def secure_file(path: Path) -> None:
-    """Restrict a file to the current user, best effort, per platform.
+    """Restrict a file to the current user and Windows system principals."""
+    if IS_WINDOWS:
+        from agyswap.windows_acl import restrict
 
-    On POSIX this is ``chmod 0600``.  On Windows ``chmod`` only toggles the
-    read-only bit, so the ACL is rewritten with ``icacls`` instead.  Failure is
-    never fatal: the caller may be on a filesystem without ACL support.
-    """
-    try:
-        if not IS_WINDOWS:
-            os.chmod(path, 0o600)
-            return
-        user = os.environ.get("USERNAME") or getpass.getuser()
-        if not user:
-            return
-        subprocess.run(
-            [
-                "icacls", str(path),
-                "/inheritance:r",
-                "/grant:r", f"{user}:F",
-                "/grant:r", "*S-1-5-18:F",        # SYSTEM
-                "/grant:r", "*S-1-5-32-544:F",    # Administrators
-            ],
-            capture_output=True,
-            timeout=10,
-            creationflags=_CREATE_NO_WINDOW,
-        )
-    except Exception:
-        pass
+        restrict(path)
+    else:
+        os.chmod(path, 0o600)
 
 
 def secure_dir(path: Path) -> None:
-    """Restrict a directory to the current user, best effort, per platform."""
-    try:
-        if not IS_WINDOWS:
-            os.chmod(path, 0o700)
-            return
-        secure_file(path)
-    except Exception:
-        pass
+    """Restrict an agy-swap directory and its future children."""
+    if IS_WINDOWS:
+        from agyswap.windows_acl import restrict
+
+        restrict(path, directory=True)
+    else:
+        os.chmod(path, 0o700)
 
 
 def atomic_write(
@@ -334,27 +316,35 @@ def atomic_write(
     *,
     mode: int = 0o600,
     secure: bool = False,
+    create_only: bool = False,
 ) -> None:
-    """Write ``content`` to ``path`` atomically, never leaving a partial file."""
+    """Publish complete content, optionally requiring a missing destination."""
     path.parent.mkdir(parents=True, exist_ok=True)
-    fd, tmp = tempfile.mkstemp(dir=str(path.parent), suffix=".tmp")
+    if IS_WINDOWS and secure:
+        from agyswap.windows_acl import private_temp_file
+
+        fd, temp_path = private_temp_file(path.parent)
+        tmp = str(temp_path)
+    else:
+        fd, tmp = tempfile.mkstemp(dir=str(path.parent), suffix=".tmp")
     try:
-        with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as handle:
-            handle.write(content)
+        if not IS_WINDOWS:
+            os.fchmod(fd, 0o600 if secure else mode)
+        handle = os.fdopen(fd, "w", encoding="utf-8", newline="\n")
         fd = -1
-        _replace_with_retry(tmp, path)
-        if secure:
-            secure_file(path)
-        elif not IS_WINDOWS:
-            os.chmod(path, mode)
-    except BaseException:
+        with handle:
+            handle.write(content)
+        if create_only:
+            os.link(tmp, path)
+        else:
+            _replace_with_retry(tmp, path)
+    finally:
         if fd >= 0:
             os.close(fd)
         try:
             os.unlink(tmp)
         except OSError:
             pass
-        raise
 
 
 # ---------------------------------------------------------------------------
@@ -447,7 +437,7 @@ def delete_profile_token(profile: Path) -> None:
             pass
 
 
-def write_profile_token(profile: Path, content: str) -> list[str]:
+def write_profile_token(profile: Path, content: str, *, create_only: bool = False) -> list[str]:
     """Write ``content`` into a profile's own token files.
 
     Propagate failures writing agy's primary file. The compatibility copy is
@@ -459,7 +449,7 @@ def write_profile_token(profile: Path, content: str) -> list[str]:
     primary, compatibility = profile_token_paths(profile)
     primary.parent.mkdir(parents=True, exist_ok=True)
     secure_dir(primary.parent)
-    atomic_write(primary, document, secure=True)
+    atomic_write(primary, document, secure=True, create_only=create_only)
     written = [str(primary)]
     try:
         atomic_write(compatibility, document, secure=True)
@@ -775,6 +765,15 @@ def _keyring_disabled() -> bool:
     )
 
 
+def force_file_token() -> bool:
+    return os.environ.get("AGY_CLI_FORCE_FILE_TOKEN_STORAGE", "").lower() in {"1", "true"}
+
+
+def file_only_mode() -> bool:
+    """Use the primary file as agy-swap's active credential source."""
+    return _keyring_disabled() or force_file_token()
+
+
 def _keyring_backend() -> str:
     if _keyring_disabled():
         return "disabled"
@@ -873,7 +872,7 @@ def _file_candidates() -> list[tuple[str, Path]]:
         try:
             if path.is_file():
                 found.append((path.read_text(encoding="utf-8"), path))
-        except OSError:
+        except (OSError, UnicodeError):
             continue
     return found
 
@@ -882,7 +881,7 @@ def read_token_mirror() -> Optional[str]:
     """The token copy agy-swap saved for file-only sessions, if any."""
     try:
         text = paths.SSH_TOKEN_MIRROR.read_text(encoding="utf-8")
-    except OSError:
+    except (OSError, UnicodeError):
         return None
     return ensure_token_document(text)
 
@@ -936,7 +935,10 @@ def _scored_candidates() -> list[tuple[tuple[float, float], str, str]]:
 
 
 def read_token() -> tuple[Optional[str], str]:
-    """Return ``(token_json, source)`` choosing the freshest available copy."""
+    """Read the primary file in file mode, otherwise read the freshest live token."""
+    if file_only_mode() or ssh_session():
+        primary = read_wrapped_token(paths.SSH_TOKEN_PATH)
+        return (primary, str(paths.SSH_TOKEN_PATH)) if primary else (None, "none")
     scored = _scored_candidates()
     if not scored:
         return None, "none"
@@ -963,7 +965,9 @@ def live_tokens() -> list[tuple[str, str]]:
     return tokens
 
 
-def write_token(content: str) -> list[str]:
+def write_token(
+    content: str, *, require_primary: bool = False, create_primary: bool = False
+) -> list[str]:
     """Write ``content`` everywhere agy might look.  Returns what succeeded.
 
     The token is normalized to the ``{"token": ..., "auth_method": ...}``
@@ -977,11 +981,18 @@ def write_token(content: str) -> list[str]:
     if document is None:
         return []
 
+    require_primary = require_primary or create_primary
     written: list[str] = []
+    if require_primary:
+        atomic_write(paths.SSH_TOKEN_PATH, document, secure=True, create_only=create_primary)
+        written.append(str(paths.SSH_TOKEN_PATH))
+
     if write_keyring(document):
         written.append(f"keyring:{_keyring_backend()}")
 
     for path in paths.TOKEN_CANDIDATES:
+        if require_primary and path == paths.SSH_TOKEN_PATH:
+            continue
         try:
             atomic_write(path, document, secure=True)
             written.append(str(path))

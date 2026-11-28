@@ -41,6 +41,33 @@ class SharedAgyProcessesTest(unittest.TestCase):
         ]
         self.assertEqual(self._scan(candidates), [3, 4, 6, 7, 10])
 
+    def test_single_dash_profile_flags_can_be_isolated(self):
+        profile = paths.BACKUP_ROOT / "private"
+        process = self._process(
+            1, "-gemini_dir", str(profile), "-app_data_dir", ".", file_only=True
+        )
+        self.assertEqual(self._scan([process]), [])
+
+    def test_explicit_cli_dir_name_blocks_isolation(self):
+        profile = paths.BACKUP_ROOT / "private"
+        for flag in ("--cli_dir_name=private", "-cli-dir-name"):
+            with self.subTest(flag=flag):
+                args = [f"--gemini_dir={profile}", flag]
+                if "=" not in flag:
+                    args.append("private")
+                process = self._process(1, *args, file_only=True)
+                self.assertEqual(self._scan([process]), [1])
+
+    def test_profile_flags_cannot_be_confused_with_values_or_late_overrides(self):
+        profile = paths.BACKUP_ROOT / "private"
+        candidates = [
+            self._process(1, "acp", "--agent", f"--gemini_dir={profile}", file_only=True),
+            self._process(2, f"--gemini_dir={profile}", "acp", "--agent", "--",
+                          f"--gemini_dir={paths.GEMINI_DIR}", file_only=True),
+            self._process(3, f"--gemini_dir={profile}", "acp", "--agent", "default", file_only=True),
+        ]
+        self.assertEqual(self._scan(candidates), [1, 2])
+
     def test_inaccessible_running_agy_is_reported_and_exited_agy_is_skipped(self):
         inaccessible = self._process(1, "acp")
         inaccessible.cmdline.side_effect = psutil.AccessDenied

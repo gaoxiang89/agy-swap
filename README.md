@@ -157,16 +157,22 @@ Removing accounts closes gaps in the remaining slot numbers while preserving rot
 
 `agyswap switch` rewrites the shared token that the next plain `agy` will
 read. It stops before writing if a running agy session might still refresh
-that token and reports its PID. Exit the listed sessions and retry the switch.
+that token and reports its PID. Only sessions confirmed to use both an
+isolated directory and file-only credentials are allowed to keep running;
+unreadable or ambiguous process information fails closed and blocks the
+switch. Exit the listed sessions and retry the switch.
 `agyswap switch --force <account>` bypasses the check and keeps those sessions
 running, so they can still overwrite the shared login on refresh. The check
-is a snapshot of local processes.
+is only a snapshot of local processes, not a lock, so it cannot cover sessions
+started afterward. For long-running or concurrent multi-account work, use
+separate `agyswap run` profiles rather than relying on `switch --force`.
 
 When several accounts must stay online at the same time, `agyswap run` gives
 one account a private Gemini root and launches agy against it:
 
 ```bash
 agyswap run 2                  # interactive session as account #2
+agyswap run 2 acp              # ACP server as account #2
 agyswap run 2 --print "hello"  # pass agy options after the id
 agyswap run work --model ...   # aliases work too
 ```
@@ -189,10 +195,9 @@ agy is launched as `agy --gemini_dir=<profile>` and with
   namespaced by config directory. Forcing file storage is what keeps profiles
   from sharing it.
 
-Because each profile has its own token file, an agy process refreshing an
-account in the background can no longer overwrite the account another profile
-uses. The shared `~/.gemini` slot is left alone, so plain `agy` behaves exactly
-as before.
+Each account has its own token file and refreshes within that profile.
+`agyswap run` reuses an existing credential for the account. Two sessions for
+the same account share the profile, so agy's refresh behavior still applies.
 
 Notes:
 
@@ -303,28 +308,27 @@ account its usage stays visible after you switch away.
   separate Gemini root; only `settings.json` is seeded from the default root.
   Use `agyswap run` for concurrent sessions, and plain `agy` when one account
   at a time is enough.
-- **A desktop agy can delete the SSH token file.** agy 1.5.x removes the file
-  when it refreshes a keyring token from a non-SSH session. Run
-  `agyswap sync --if-missing` before starting agy over SSH to restore it; see
-  [SSH and headless sessions](#ssh-and-headless-sessions).
+- **A desktop keyring refresh can remove the SSH token file.** File-only
+  storage gives desktop, SSH and ACP the same primary credential. See
+  [SSH and headless sessions](#ssh-and-headless-sessions) for setup and recovery.
 - **Quota is only known for accounts agy has reported on.** An account never used
   since you installed agy-swap shows `no samples yet` rather than a guess.
 - **Each machine has its own data.** `~/.agy-swap` (registry, backups, cache) is
   per-machine; it is not synced. A WSL install and a Windows install keep
   separate account lists.
-- Credential backups are base64-encoded, not encrypted. They are written
-  atomically and locked down (`0600` on POSIX, an ACL on Windows), but anyone
-  who can read your home directory as you can read them.
+- Credential backups use Base64 encoding. agy-swap creates its credential
+  files with `0600` on POSIX and a private ACL on Windows. Protect the profile
+  and backup directories as you would any other plaintext credentials.
 
 ## How it works
 
 - Backs up the OAuth token per account in `~/.agy-swap/credentials/`
-- Switching rewrites the live token in **every** store agy might read: the OS
-  keyring, both token files, and agy-swap's SSH mirror, so they can never drift
-  apart
+- In file-only mode, switching writes the primary token before committing the
+  active account. agy-swap also attempts to update the compatibility file and
+  recovery mirror. With keyring access enabled, it updates that store too.
 - `agyswap run` gives one account its own Gemini root and launches agy with
-  `--gemini_dir` plus file-only token storage, so concurrent sessions cannot
-  overwrite each other; refreshed tokens are folded back into the backups
+  `--gemini_dir` plus file-only token storage. Concurrent sessions for different
+  accounts use separate files. Refreshed tokens are folded back into the backups.
 - Account identity is read from the token itself — the signed `id_token` JWT in
   the file, the `id_token_email` field some agy builds write to the Credential
   Manager, or Google's `userinfo` endpoint when a store keeps neither — so it
@@ -351,41 +355,31 @@ platform, and on Windows the keyring is also unusable at the OS level there
 
 ### SSH and headless sessions
 
-agy deliberately skips the OS keyring when `SSH_CONNECTION`, `SSH_CLIENT`, or
-`SSH_TTY` is set. On Linux and macOS, `env -u SSH_CONNECTION -u SSH_CLIENT -u
-SSH_TTY agy` makes it read the keyring again. On Windows that cannot work: an
-SSH logon is a network logon, and Credential Manager refuses every call with
-`ERROR_NO_SUCH_LOGON_SESSION` (1312).
-
-`agyswap sync` writes the active token to both file locations and refreshes the
-keyring when it is reachable. Run it once from a desktop session to mirror the
-keyring token, then restore it over SSH after a reboot or after agy prunes the
-file:
-
-```bash
-agyswap sync                 # desktop: keyring -> files + ~/.agy-swap/ssh-token.json
-agyswap sync --if-missing    # SSH: restore only when agy's file is absent
-```
-
-To make each SSH `agy` start self-healing, wrap it in your PowerShell profile on
-the machine:
+agy uses its primary file when `SSH_CONNECTION`, `SSH_CLIENT`, or `SSH_TTY` is
+set. To have Windows desktop apps use the same file, run `agyswap setup` or
+set these user-level variables. Then restart the terminals and ACP clients
+that launch agy.
 
 ```powershell
-function agy {
-    if ($env:SSH_CONNECTION -or $env:SSH_CLIENT -or $env:SSH_TTY) {
-        agyswap sync --if-missing --quiet
-    }
-    & "$env:LOCALAPPDATA\agy\bin\agy.exe" @args
-}
+[Environment]::SetEnvironmentVariable('AGY_CLI_FORCE_FILE_TOKEN_STORAGE', '1', 'User')
+[Environment]::SetEnvironmentVariable('AGYSWAP_DISABLE_KEYRING', '1', 'User')
 ```
 
-`--if-missing` never overwrites a token agy refreshed itself, and `--quiet`
-keeps the wrapper silent. `agyswap doctor` reports which storage agy will use in
-the current session, the file's state, and whether the mirror exists.
+Sign in on the desktop and run `agyswap add` to register the default account
+and save recovery credentials. SSH into the same Windows user and start `agy`
+directly. For ACP, use `agy acp` with the default directories to share the login
+or `agyswap run <account> acp` to use an isolated profile. Native agy writes to
+the profile directory, so its access permissions matter for files it creates.
 
-> Upstream agy has two open issues here: there is no way to opt back into the
-> keyring over SSH, and a desktop refresh can delete the SSH token file. Until
-> those are fixed, the mirror plus `sync --if-missing` is the durable workaround.
+Use `agyswap sync --if-missing` to recover a missing or invalid primary file.
+In file-only mode, close any shared CLI or ACP sessions first. Recovery uses
+the identity of the primary file when it can read it, then the recorded default
+account when the file is unavailable. If the sources disagree and no account
+has been recorded, select a managed account with `agyswap switch <account>`.
+Use `agyswap doctor` to inspect the primary file and backup sources.
+
+For a one-time transition from Credential Manager, run `agyswap sync` from a
+desktop shell with keyring access before enabling the file-only variables.
 
 ### Environment overrides
 
@@ -393,7 +387,8 @@ the current session, the file's state, and whether the mirror exists.
 |---|---|
 | `AGY_GEMINI_DIR` | agy-swap's view of agy's config root (default `~/.gemini`). agy itself ignores this; use agy's `--gemini_dir` flag to move agy. |
 | `AGYSWAP_DATA_DIR` | agy-swap's data root (default `~/.agy-swap`) |
-| `AGYSWAP_DISABLE_KEYRING` | `1` forces the file-only credential path |
+| `AGY_CLI_FORCE_FILE_TOKEN_STORAGE` | `1` makes agy use its primary token file in desktop and ACP sessions |
+| `AGYSWAP_DISABLE_KEYRING` | `1` makes agy-swap skip OS keyring reads and writes |
 | `AGY_EXE` | agy executable used by `agyswap run` (default: `PATH`) |
 | `AGYSWAP_PROFILE_EMAIL` | set automatically by `agyswap run` for quota attribution |
 

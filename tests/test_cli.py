@@ -414,6 +414,37 @@ class RunCliTest(unittest.TestCase):
         self.assertEqual(args.agy_args, ["--print", "hi"])
 
 
+class SwitchCliTest(unittest.TestCase):
+    def test_force_is_forwarded_and_warns_about_shared_overwrites(self):
+        switcher = mock.Mock()
+        switcher.switch.return_value = {
+            "previous": "alice@example.com",
+            "active": "bob@example.com",
+            "targets": ["token"],
+        }
+        args = mock.Mock(identifier="2", force=True)
+
+        with mock.patch.object(cli, "console"), \
+             mock.patch.object(cli, "error_console") as errors:
+            cli.cmd_switch(switcher, args)
+
+        switcher.switch.assert_called_once_with("2", force=True)
+        self.assertIn(
+            "may overwrite the shared login",
+            errors.print.call_args.args[0],
+        )
+
+    def test_parser_accepts_force_before_the_identifier(self):
+        with mock.patch.object(cli, "cmd_switch") as handler, mock.patch.object(
+            cli.sys, "argv", ["agyswap", "switch", "--force", "2"]
+        ):
+            cli.main()
+
+        args = handler.call_args.args[1]
+        self.assertEqual(args.identifier, "2")
+        self.assertTrue(args.force)
+
+
 class LoginCliTest(unittest.TestCase):
     def setUp(self):
         bootstrap.reset()

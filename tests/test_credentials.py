@@ -208,6 +208,14 @@ class AtomicWriteTest(unittest.TestCase):
         leftovers = list(target.parent.glob("*.tmp"))
         self.assertEqual(leftovers, [])
 
+    def test_failed_write_preserves_destination_and_cleans_staging_file(self):
+        target = paths.BACKUP_ROOT / "nested" / "file.json"
+        credentials.atomic_write(target, "original", secure=True)
+        with self.assertRaises(UnicodeEncodeError):
+            credentials.atomic_write(target, "\ud800", secure=True)
+        self.assertEqual(target.read_text(encoding="utf-8"), "original")
+        self.assertEqual(list(target.parent.glob("*.tmp")), [])
+
     def test_backup_roundtrip(self):
         token = make_token("round@example.com")
         paths.CREDENTIALS_DIR.mkdir(parents=True, exist_ok=True)

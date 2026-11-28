@@ -88,6 +88,8 @@ def current_email(*, allow_network: bool = True) -> Optional[str]:
         email = credentials.email_from_token(token, allow_network=allow_network)
         if email:
             return email
+    if credentials.file_only_mode() or credentials.ssh_session():
+        return None
     return _legacy_active_email() or _email_from_oauth_creds()
 
 
@@ -172,6 +174,8 @@ class AgySwitcher:
     ) -> None:
         """Persist ``content`` to ``owner``'s backup without clobbering a newer copy."""
         existing = credentials.read_token_backup(owner.credential_number, owner.email)
+        if existing == content:
+            return
         if existing:
             cand_exp = credentials.token_expiry(content)
             exist_exp = credentials.token_expiry(existing)
@@ -241,87 +245,46 @@ class AgySwitcher:
             "number": account.number if account else None,
         }
 
-    def sync(self, *, if_missing: bool = False) -> dict:
-        """Restore the active token into agy's file store.
-
-        agy skips the OS keyring whenever it detects an SSH session and reads
-        ``~/.gemini/antigravity-cli/antigravity-oauth-token`` instead.  On a
-        Windows SSH logon the keyring is unreachable at the OS level as well,
-        so that file is the only way in.
-
-        The token is the freshest one agy-swap can see -- the keyring or a token
-        file on a desktop, agy-swap's mirror or the active account's backup over
-        SSH.  ``if_missing`` makes the call safe to run before every agy start:
-        an existing file is left alone, so a token agy refreshed itself is never
-        replaced with an older copy.
-        """
-        target = paths.SSH_TOKEN_PATH
-        if if_missing and credentials.has_wrapped_token(target):
-            return {
-                "status": "present",
-                "source": None,
-                "email": None,
-                "path": str(target),
-                "targets": [],
-            }
-        return self._sync_locked(target)
-
     @_registry_mutation
-    def _sync_locked(self, target) -> dict:
-        scored: list[tuple[tuple[float, int], str, str]] = []
+    def sync(self, *, if_missing: bool = False) -> dict:
+        """Restore agy's primary token file, preserving identity in file-only mode."""
+        target = paths.SSH_TOKEN_PATH
+        create_primary = if_missing and not target.exists()
+        primary = credentials.read_wrapped_token(target)
+        present = {
+            "status": "present", "source": None, "email": None,
+            "path": str(target), "targets": [],
+        }
+        if if_missing and primary:
+            return present
 
-        live, live_source = credentials.read_token()
-        if live:
-            scored.append(
-                ((credentials.token_expiry(live) or 0.0, 3), live, live_source)
-            )
+        file_only = credentials.file_only_mode()
+        if file_only:
+            self._ensure_shared_agy_idle()
+            primary = credentials.read_wrapped_token(target)
+            if if_missing and primary:
+                return present
+        source, content, email = self._recovery_token(primary, file_only=file_only)
+        if if_missing and credentials.has_wrapped_token(target):
+            return present
+        try:
+            written = credentials.write_token(content, require_primary=True, create_primary=create_primary)
+        except FileExistsError as exc:
+            if create_primary and credentials.has_wrapped_token(target):
+                return present
+            raise AgyError(f"The primary token file changed during recovery: {target}") from exc
+        except OSError as exc:
+            raise AgyError(f"Could not write the primary token file: {exc}") from exc
+        if str(target) not in written:
+            raise AgyError(f"Could not write the primary token file: {target}")
 
-        mirror = credentials.read_token_mirror()
-        if mirror:
-            scored.append(
-                (
-                    (credentials.token_expiry(mirror) or 0.0, 2),
-                    mirror,
-                    str(paths.SSH_TOKEN_MIRROR),
-                )
-            )
-
-        account = self._active_account()
-        if account:
-            backup = credentials.read_token_backup(
-                account.credential_number, account.email
-            )
-            if backup:
-                scored.append(
-                    (
-                        (credentials.token_expiry(backup) or 0.0, 1),
-                        backup,
-                        f"backup:{account.email}",
-                    )
-                )
-
-        if not scored:
-            raise AgyError(
-                "No token available to sync. Log in with agy on a desktop "
-                "session, run 'agyswap add' there, then run 'agyswap sync'."
-            )
-
-        scored.sort(key=lambda item: item[0])
-        _, content, source = scored[-1]
-
-        email = credentials.email_from_token(content, allow_network=False)
         if email:
-            _write_google_accounts(email)
             owner = self._find_account_by_email(email)
             if owner:
-                # Capture a refresh agy performed while this account was active,
-                # without overwriting a fresher backup saved earlier.
                 self._save_backup_if_fresher(owner, content)
-                if self._seq.active_email != owner.email:
-                    self._seq.active_email = owner.email
-                    self._save_sequence()
+            active = owner.email if owner else (email if file_only else None)
+            self._record_active(email, active=active)
 
-        written = credentials.write_token(content)
         return {
             "status": "synced",
             "source": source,
@@ -330,6 +293,77 @@ class AgySwitcher:
             "targets": written,
         }
 
+    def _recovery_token(self, primary: Optional[str], *, file_only: bool) -> tuple[str, str, Optional[str]]:
+        live = credentials.live_tokens()
+        if primary and file_only:
+            # Inventory deduplicates by payload, so it can label the primary
+            # token as a different store when both contain the same bytes.
+            live = [(source, token) for source, token in live if token != primary]
+            live.append((str(paths.SSH_TOKEN_PATH), primary))
+
+        expected = (
+            credentials.email_from_token(primary, allow_network=False)
+            if primary else self._seq.active_email
+        )
+        account = self._find_account_by_email(expected) if file_only and expected else None
+        if not file_only:
+            account = self._active_account()
+
+        candidates: list[tuple[str, str, Optional[str]]] = []
+        if account:
+            if file_only:
+                profile = paths.profile_gemini_dir(account.email)
+                token = self._matching_profile_token(account, profile)
+                if token:
+                    candidates.append((f"profile:{account.email}", token, account.email))
+            backup = credentials.read_token_backup(
+                account.credential_number, account.email
+            )
+            if backup:
+                email = credentials.email_from_token(backup, allow_network=False)
+                candidates.append((f"backup:{account.email}", backup, email or account.email))
+        mirror = credentials.read_token_mirror()
+        if mirror:
+            live.insert(0, (str(paths.SSH_TOKEN_MIRROR), mirror))
+        candidates.extend(
+            (source, token, credentials.email_from_token(token, allow_network=False))
+            for source, token in live
+        )
+
+        if file_only:
+            if expected:
+                candidates = [
+                    item for item in candidates if item[2] and item[2].casefold() == expected.casefold()
+                ]
+            elif primary:
+                # Its identity is unknown, so only reuse the primary itself.
+                return str(paths.SSH_TOKEN_PATH), primary, None
+            elif len({email.casefold() if email else token
+                      for _, token, email in candidates}) > 1:
+                raise AgyError("Recovery sources disagree on the account. "
+                               "Use 'agyswap switch <account>' to select the default login.")
+
+        if not candidates:
+            if file_only and expected:
+                raise AgyError(f"No recovery token for {expected}. "
+                               "Log in again or select a managed account with 'agyswap switch'.")
+            raise AgyError(
+                "No token available to sync. Log in with agy on a desktop "
+                "session, run 'agyswap add' there, then run 'agyswap sync'."
+            )
+
+        # Stable ties prefer live stores, then the mirror, then backups.
+        return max(reversed(candidates), key=lambda item: credentials.token_expiry(item[1]) or 0.0)
+
+    def _record_active(self, email: str, *, active: Optional[str]) -> None:
+        try:
+            if active and self._seq.active_email != active:
+                self._seq.active_email = active
+                self._save_sequence()
+            _write_google_accounts(email)
+        except OSError as exc:
+            raise AgyError(f"The token was written, but account bookkeeping could not be updated: {exc}") from exc
+
     # -- isolated profiles ------------------------------------------------
 
     def profile_dir(self, identifier: str) -> Path:
@@ -337,20 +371,16 @@ class AgySwitcher:
         account = self._resolve_account(identifier)
         return paths.profile_gemini_dir(account.email)
 
-    def _capture_profile_token(self, account: Account, profile: Path) -> Optional[str]:
-        """Fold a profile's refreshed token into the account backup.
-
-        The profile file is authoritative while an isolated session runs, so it
-        may be newer than the backup.  A token that belongs to a different
-        account is ignored rather than written into the wrong slot.
-        """
-        token = credentials.read_profile_token(profile)
-        if not token:
-            return None
+    def _matching_profile_token(
+        self, account: Account, profile: Path, *, primary_only: bool = False
+    ) -> Optional[str]:
+        primary, _ = credentials.profile_token_paths(profile)
+        token = credentials.read_wrapped_token(primary)
+        if not token and not primary_only:
+            token = credentials.read_profile_token(profile)
         email = credentials.email_from_token(token, allow_network=False)
-        if email and email.lower() != account.email.lower():
+        if email and email.casefold() != account.email.casefold():
             return None
-        self._save_backup_if_fresher(account, token)
         return token
 
     @_registry_mutation
@@ -363,34 +393,56 @@ class AgySwitcher:
         """
         account = self._resolve_account(identifier)
         profile = paths.profile_gemini_dir(account.email)
+        primary, _ = credentials.profile_token_paths(profile)
+        create_only = not primary.exists()
+        existing = self._matching_profile_token(account, profile, primary_only=True)
 
-        # Capture a refresh from an earlier run that exited before we could.
-        self._capture_profile_token(account, profile)
-
-        token = credentials.read_token_backup(account.credential_number, account.email)
-        if not token:
+        backup = credentials.read_token_backup(account.credential_number, account.email)
+        backup_email = credentials.email_from_token(backup, allow_network=False)
+        if backup_email and backup_email.casefold() != account.email.casefold():
             raise AgyError(
-                f"No stored token for {account.email}. "
-                f"Log in with agy and run 'agyswap add' first."
-            )
-
-        expected = credentials.email_from_token(token, allow_network=False)
-        if expected and expected.lower() != account.email.lower():
-            raise AgyError(
-                f"Stored token for {account.email} actually belongs to {expected}. "
+                f"Stored token for {account.email} actually belongs to {backup_email}. "
                 f"Log in to {account.email} in agy and run 'agyswap add' to fix."
             )
 
+        # Starting another session normally reuses the primary. A newer backup
+        # may carry a different refresh grant after a fresh login.
+        backup_grant = credentials.refresh_token(backup)
+        existing_grant = credentials.refresh_token(existing)
+        use_backup = (credentials.token_expiry(backup) or 0) > (credentials.token_expiry(existing) or 0) and (
+            (backup_grant and backup_grant != existing_grant)
+            or (not existing_grant and credentials.token_is_expired(existing))
+        )
+        token = backup
+        if not existing:
+            fallback = self._matching_profile_token(account, profile)
+            token = max(filter(None, (fallback, backup)), default=None,
+                        key=lambda item: credentials.token_expiry(item) or 0)
+        if not existing and not token:
+            raise AgyError(f"No stored token for {account.email}. Run 'agyswap login' first.")
+
+        written: list[str] = []
         try:
             profile.mkdir(parents=True, exist_ok=True)
             credentials.secure_dir(profile)
-            written = credentials.write_profile_token(profile, token)
+            if existing and not use_backup:
+                self._save_backup_if_fresher(account, existing)
+            else:
+                latest = self._matching_profile_token(account, profile, primary_only=True)
+                if latest and latest != existing:
+                    self._save_backup_if_fresher(account, latest)
+                else:
+                    try:
+                        written = credentials.write_profile_token(profile, token, create_only=create_only)
+                    except FileExistsError:
+                        if not create_only or not self._matching_profile_token(
+                            account, profile, primary_only=True
+                        ):
+                            raise
         except OSError as exc:
             raise AgyError(
                 f"Could not write the isolated token for {account.email}: {exc}"
             ) from exc
-        if not written:
-            raise AgyError(f"Could not write the isolated token for {account.email}.")
 
         seeded = credentials.seed_profile_config(profile)
         return {
@@ -407,7 +459,8 @@ class AgySwitcher:
         account = self._find_account_by_email(email)
         if not account:
             raise AccountNotFoundError(f"No account found: {email}")
-        token = credentials.read_profile_token(profile)
+        primary, _ = credentials.profile_token_paths(profile)
+        token = credentials.read_wrapped_token(primary) or credentials.read_profile_token(profile)
         result = {
             "number": account.number,
             "email": account.email,
@@ -452,6 +505,13 @@ class AgySwitcher:
             raise AgyError(
                 "No agy token found. Log in with agy first, then run 'agyswap add'."
             )
+        file_only = credentials.file_only_mode()
+        primary_source = str(paths.SSH_TOKEN_PATH)
+        if file_only:
+            primary = credentials.read_wrapped_token(paths.SSH_TOKEN_PATH)
+            if primary:
+                tokens = [(source, token) for source, token in tokens if token != primary]
+                tokens.append((primary_source, primary))
         if email_override and len(tokens) > 1:
             found = ", ".join(
                 f"{credentials.email_from_token(text) or 'unknown'} ({source})"
@@ -463,7 +523,9 @@ class AgySwitcher:
                 f"'agyswap alias' to give them labels."
             )
         return [
-            (source, self._register_token(text, email_override))
+            (source, self._register_token(
+                text, email_override, activate=not file_only or source == primary_source
+            ))
             for source, text in tokens
         ]
 
@@ -473,10 +535,11 @@ class AgySwitcher:
         token = credentials.read_profile_token(profile)
         if not token:
             raise AgyError("The isolated agy login did not produce a usable token.")
-        return self._register_token(token, None, isolated=True)
+        return self._register_token(token, None, isolated=True, activate=False)
 
     def _register_token(
-        self, token: str, email_override: Optional[str], *, isolated: bool = False
+        self, token: str, email_override: Optional[str], *,
+        activate: bool, isolated: bool = False,
     ) -> Account:
         verified = credentials.email_from_token(token)
         if isolated and not verified:
@@ -525,10 +588,10 @@ class AgySwitcher:
             if number not in self._seq.sequence:
                 self._seq.sequence.append(number)
 
-        if not isolated:
+        if activate:
             self._seq.active_email = account.email
         self._save_sequence()
-        if not isolated and paths.SSH_TOKEN_MIRROR.exists():
+        if activate and (credentials.file_only_mode() or paths.SSH_TOKEN_MIRROR.exists()):
             credentials.write_token_mirror(token)
         return account
 
@@ -669,11 +732,26 @@ class AgySwitcher:
 
     @_registry_mutation
     def switch(self, identifier: Optional[str] = None, *, force: bool = False) -> dict:
+        if not force:
+            self._ensure_shared_agy_idle()
         if identifier is None:
             target = self._next_enabled_account()
         else:
             target = self._resolve_account(identifier)
-        return self._activate(target, force=force)
+        return self._activate(target)
+
+    @staticmethod
+    def _ensure_shared_agy_idle() -> None:
+        try:
+            pids = shared_agy_pids()
+        except (psutil.Error, OSError, RuntimeError) as exc:
+            raise AgyError("Could not check for running agy sessions. "
+                           "Close shared CLI and ACP sessions before retrying.") from exc
+        if pids:
+            listed = ", ".join(str(pid) for pid in pids)
+            raise AgyError(f"Running agy sessions may use shared credentials (PIDs: {listed}). "
+                           "Close them before retrying, or use 'agyswap run <account>' "
+                           "to launch an isolated session.")
 
     def _next_enabled_account(self) -> Account:
         enabled = [
@@ -693,15 +771,9 @@ class AgySwitcher:
             )
         return enabled[(index + 1) % len(enabled)]
 
-    def _activate(self, target: Account, *, force: bool) -> dict:
-        token = credentials.read_token_backup(target.credential_number, target.email)
-        if not token:
-            raise AgyError(
-                f"No stored token for {target.email}. "
-                f"Log in with agy and run 'agyswap add' first."
-            )
-
-        expected = credentials.email_from_token(token, allow_network=False)
+    def _activate(self, target: Account) -> dict:
+        backup = credentials.read_token_backup(target.credential_number, target.email)
+        expected = credentials.email_from_token(backup, allow_network=False)
         if expected and expected.lower() != target.email.lower():
             raise AgyError(
                 f"Stored token for {target.email} actually belongs to {expected}. "
@@ -709,33 +781,34 @@ class AgySwitcher:
             )
 
         previous = current_email()
-        live = credentials.read_token()[0]
-        if not force:
-            try:
-                pids = shared_agy_pids()
-            except (psutil.Error, OSError, RuntimeError) as exc:
-                raise AgyError(
-                    "Could not check for running agy sessions. Close shared sessions before "
-                    "retrying, or use 'agyswap switch --force' to bypass the check."
-                ) from exc
-            if pids:
-                listed = ", ".join(str(pid) for pid in pids)
-                raise AgyError(
-                    f"Running agy sessions may use shared credentials (PIDs: {listed}). "
-                    f"Close them before switching, or use 'agyswap run {target.number}' "
-                    "to launch an isolated session."
-                )
+        live, _ = credentials.read_token()
+        live_email = credentials.email_from_token(live, allow_network=False)
+        profile = paths.profile_gemini_dir(target.email)
+        isolated = self._matching_profile_token(target, profile)
+        same_account = live_email and live_email.casefold() == target.email.casefold()
+        token = max(filter(None, (live if same_account else None, isolated, backup)),
+                    default=None, key=lambda item: credentials.token_expiry(item) or 0)
+        if not token:
+            raise AgyError(f"No stored token for {target.email}. Run 'agyswap login' first.")
+
+        require_primary = credentials.file_only_mode() or bool(credentials.ssh_session())
         if live:
-            live_email = credentials.email_from_token(live, allow_network=False)
             owner = self._find_account_by_email(live_email) if live_email else None
             if owner:
-                # Capture any refresh agy performed while this account was active.
-                self._save_backup_if_fresher(owner, live)
+                try:
+                    self._save_backup_if_fresher(owner, live, required=require_primary)
+                except OSError as exc:
+                    raise AgyError(f"Could not preserve the current token for {owner.email}: {exc}") from exc
 
-        written = credentials.write_token(token)
-        _write_google_accounts(target.email)
-        self._seq.active_email = target.email
-        self._save_sequence()
+        try:
+            written = credentials.write_token(token, require_primary=require_primary)
+        except OSError as exc:
+            raise AgyError(f"Could not write the primary token file: {exc}") from exc
+        primary_written = str(paths.SSH_TOKEN_PATH) in written
+        keyring_written = any(item.startswith("keyring:") for item in written)
+        if not primary_written and (require_primary or not keyring_written):
+            raise AgyError("Could not write the active token. Run 'agyswap doctor'.")
+        self._record_active(target.email, active=target.email)
         return {
             "previous": previous,
             "active": target.email,

@@ -9,7 +9,7 @@ import time
 from pathlib import Path
 from typing import Optional
 
-from agyswap import __version__, credentials, paths, quota
+from agyswap import __version__, credentials, paths, quota, winenv
 from agyswap.switcher import AccountNotFoundError, AgyError, AgySwitcher, current_email
 from agyswap.timeutil import format_duration, parse_iso_ts
 
@@ -196,7 +196,15 @@ def cmd_sync(sw: AgySwitcher, args) -> None:
     console.print(f"[green]Synced[/green] token from {result['source']}")
     for target in result["targets"]:
         console.print(f"  {target}")
+    _warn_missing_token_copies(result["targets"])
     console.print("[dim]Restart agy for the token to take effect.[/dim]")
+
+
+def _warn_missing_token_copies(targets: list[str]) -> None:
+    copies = (*paths.TOKEN_CANDIDATES, paths.SSH_TOKEN_MIRROR)
+    missing = [path.name for path in copies if str(path) not in targets]
+    if missing:
+        error_console.print(f"[yellow]Warning:[/yellow] Could not update: {', '.join(missing)}.")
 
 
 def _agy_executable() -> Optional[str]:
@@ -334,13 +342,85 @@ def cmd_add(sw: AgySwitcher, args) -> None:
     if len(captured) == 1:
         _source, account = captured[0]
         console.print(f"[green]Added[/green] account #{account.number}: {account.email}")
+        _file_only_hint()
         return
     console.print(f"[green]Added[/green] {len(captured)} live logins:")
     for source, account in captured:
         console.print(
             f"  #{account.number} {account.email}  [dim]({_source_label(source)})[/dim]"
         )
+    _file_only_hint()
 
+
+def _file_only_hint() -> None:
+    """One-line nudge on Windows when file-only storage is not configured."""
+    try:
+        if winenv.needs_setup():
+            console.print(
+                "[yellow]Note:[/yellow] agy on Windows keeps its token in Credential "
+                "Manager, which SSH sessions cannot read. Run "
+                "[bold]agyswap setup[/bold] to share one token file."
+            )
+    except Exception:
+        pass
+
+
+def cmd_setup(sw: AgySwitcher, args) -> None:
+    """Configure file-only token storage so desktop and SSH share one login."""
+    if not winenv.IS_WINDOWS:
+        console.print(
+            "Nothing to set up: agy-swap only needs this on Windows, where agy "
+            "defaults to Credential Manager."
+        )
+        return
+
+    status = winenv.env_status()
+    labels = {
+        "ok": "[green]active[/green]",
+        "pending": "[yellow]set, restart apps to apply[/yellow]",
+        "missing": "[red]not set[/red]",
+    }
+    for name, state in status.items():
+        console.print(f"  {name}={winenv.REQUIRED_VARS[name]}  {labels[state]}")
+
+    missing = [name for name, state in status.items() if state == "missing"]
+    wincred = credentials.keyring_status()["backend"] != "disabled" and winenv.wincred_has_token()
+    file_ok = credentials.has_wrapped_token(paths.SSH_TOKEN_PATH)
+
+    if missing:
+        if not args.yes:
+            console.print(
+                "\nThis stores the agy token in a file under your user profile "
+                "instead of Credential Manager, so SSH sessions can use it."
+            )
+            try:
+                answer = input("Set these user environment variables? [y/N] ")
+            except EOFError:
+                answer = ""
+            if answer.strip().lower() not in {"y", "yes"}:
+                console.print("Nothing changed.")
+                return
+        try:
+            written = winenv.apply(missing)
+        except OSError as exc:
+            console.print(f"[red]Error:[/red] could not write the registry: {exc}")
+            sys.exit(1)
+        for name in written:
+            console.print(f"[green]Set[/green] {name}")
+        console.print(
+            "\nRestart your terminals and apps (Narel, IDEs), or sign out and in, "
+            "so new processes see the variables."
+        )
+
+    if wincred and not file_ok:
+        console.print(
+            "\n[yellow]Credential Manager holds an agy token but the token file "
+            "is missing.[/yellow] Before the variables take effect, run "
+            "[bold]agyswap sync[/bold] in a shell without AGYSWAP_DISABLE_KEYRING "
+            "to copy it into the file. Otherwise sign in to agy again."
+        )
+    elif not missing:
+        console.print("\nAlready configured.")
 
 def cmd_recover(sw: AgySwitcher, args) -> None:
     recovered = sw.recover_accounts()
@@ -388,15 +468,11 @@ def cmd_switch(sw: AgySwitcher, args) -> None:
     console.print(
         f"Switched: [dim]{previous}[/dim] → [bold green]{result['active']}[/bold green]"
     )
+    _warn_missing_token_copies(result["targets"])
     if args.force:
         error_console.print(
             "[yellow]Warning:[/yellow] Skipped the running-session check. "
             "An existing agy session may overwrite the shared login when it refreshes."
-        )
-    if not result.get("targets"):
-        console.print(
-            "[yellow]Warning:[/yellow] could not write the token to any store. "
-            "Run [bold]agyswap doctor[/bold]."
         )
     console.print(
         "[dim]agy caches its token at startup — the change applies to new sessions.[/dim]"
@@ -474,16 +550,22 @@ def cmd_doctor(sw: AgySwitcher, args) -> None:
     table.add_row("gemini dir", str(paths.GEMINI_DIR) + ("" if paths.GEMINI_DIR.exists() else " [red](missing)[/red]"))
 
     ssh_marker = credentials.ssh_session()
+    file_only = credentials.file_only_mode()
+    primary_selected = file_only or bool(ssh_marker)
     if ssh_marker:
         table.add_row(
             "session",
             f"[yellow]SSH[/yellow] ({ssh_marker}) · agy uses file token storage",
         )
+    elif credentials.force_file_token():
+        table.add_row("session", "local · agy uses file token storage")
     else:
         table.add_row("session", "local · agy may use the keyring")
 
     ring = credentials.keyring_status()
-    if ssh_marker:
+    if ring["backend"] == "disabled":
+        ring_state = "[dim]disabled by AGYSWAP_DISABLE_KEYRING[/dim]"
+    elif ssh_marker:
         ring_state = "[yellow]bypassed in SSH[/yellow]"
     elif ring["available"]:
         ring_state = "[green]available[/green]"
@@ -491,8 +573,21 @@ def cmd_doctor(sw: AgySwitcher, args) -> None:
         ring_state = "[yellow]not found[/yellow]"
     table.add_row("keyring", f"{ring['backend']} · {ring_state}")
 
+    if winenv.IS_WINDOWS:
+        env_state = winenv.env_status()
+        env_text = {
+            "ok": "[green]active[/green]",
+            "pending": "[yellow]set, restart the terminal/app[/yellow]",
+            "missing": "[red]not set[/red]",
+        }
+        for name, state in env_state.items():
+            table.add_row("env", f"{name} · {env_text[state]}")
+        if ring["backend"] != "disabled" and winenv.wincred_has_token():
+            table.add_row("wincred", "[yellow]holds an agy token (invisible to SSH)[/yellow]")
+
     file_token = paths.SSH_TOKEN_PATH
-    if credentials.has_wrapped_token(file_token):
+    primary = credentials.read_wrapped_token(file_token)
+    if primary:
         file_state = "[green]present[/green]"
     elif file_token.exists():
         file_state = "[yellow]invalid/unwrapped — run 'agyswap sync'[/yellow]"
@@ -508,6 +603,8 @@ def cmd_doctor(sw: AgySwitcher, args) -> None:
             "ssh mirror",
             f"{mirror} · [yellow]corrupt — run 'agyswap sync'[/yellow]",
         )
+    elif primary_selected:
+        table.add_row("ssh mirror", f"{mirror} · [dim]optional recovery copy missing[/dim]")
     else:
         table.add_row(
             "ssh mirror",
@@ -531,8 +628,8 @@ def cmd_doctor(sw: AgySwitcher, args) -> None:
     elif len(live) == 1:
         source, text = live[-1]
         token_detail = f"{_source_label(source)} · {_expiry_text(text)}"
-        if ssh_marker and source != str(file_token):
-            token_detail += " [yellow](ignored by agy in SSH)[/yellow]"
+        if primary_selected and text != primary:
+            token_detail += " [dim](recovery candidate)[/dim]"
         table.add_row("token", token_detail)
         table.add_row(
             "identity",
@@ -551,8 +648,8 @@ def cmd_doctor(sw: AgySwitcher, args) -> None:
         for source, text in reversed(live):
             email = credentials.email_from_token(text) or "unknown"
             line = f"{_source_label(source)} · {email} · {_expiry_text(text)}"
-            if ssh_marker and source != str(file_token):
-                line += " [yellow](ignored by agy in SSH)[/yellow]"
+            if primary_selected:
+                line += " [green](primary)[/green]" if text == primary else " [dim](recovery candidate)[/dim]"
             table.add_row("", line)
 
     accounts = sw.list_accounts()
@@ -599,13 +696,22 @@ def cmd_doctor(sw: AgySwitcher, args) -> None:
         f'  settings.json → statusLine.command = "{statusline_command}"'
     )
 
-    if live and credentials.token_is_expired(live[-1][1]):
+    _file_only_hint()
+
+    active_token = primary if primary_selected else (live[-1][1] if live else None)
+    if active_token and credentials.token_is_expired(active_token):
         console.print(
             "\n[yellow]The active token has expired.[/yellow] Run [bold]agy[/bold] once "
             "to refresh it, or configure OAuth refresh (see README)."
         )
 
-    if ssh_marker and not credentials.has_wrapped_token(file_token):
+    if file_only and not primary:
+        console.print(
+            "\n[yellow]The primary token is missing or unreadable.[/yellow] Close shared "
+            "agy/ACP sessions, then run [bold]agyswap sync --if-missing[/bold] to recover "
+            "the current account, or sign in with agy."
+        )
+    elif ssh_marker and not primary:
         console.print(
             "\n[yellow]agy cannot use the OS keyring from this SSH session.[/yellow]\n"
             "Run [bold]agyswap sync[/bold] to restore its token file, or run it once "
@@ -750,7 +856,7 @@ def main() -> None:
   agyswap run 2            run agy with #2's isolated credential profile
   agyswap run 2 --print hi pass agy options after the id
   agyswap sync             restore the token file agy uses over SSH
-  agyswap sync --if-missing  only when agy's token file is missing
+  agyswap sync --if-missing  recover a missing or invalid primary token
   agyswap disable 2        hold an account out of rotation
   agyswap enable 2         return an account to rotation
   agyswap remove 1 2       remove accounts and close gaps
@@ -759,6 +865,7 @@ def main() -> None:
   agyswap alias 2 --unset  remove an alias
   agyswap tui              interactive dashboard
   agyswap watch            dashboard on the watch page
+  agyswap setup            Windows: set file-only token env vars (desktop + SSH)
   agyswap doctor           show what agy-swap can see on this machine
   agyswap upgrade          upgrade agy-swap with the tool that installed it
 """,
@@ -800,7 +907,7 @@ def main() -> None:
     )
     p_sync.add_argument(
         "--if-missing", action="store_true",
-        help="do nothing when agy's token file already exists",
+        help="leave an existing valid primary token in place",
     )
     p_sync.add_argument("--quiet", action="store_true", help="no output on success")
 
@@ -822,6 +929,11 @@ def main() -> None:
     sub.add_parser("tui", help="launch interactive dashboard")
     sub.add_parser("watch", help="dashboard on the watch page")
 
+    p_setup = sub.add_parser(
+        "setup", help="Windows: share one token file between desktop and SSH"
+    )
+    p_setup.add_argument("--yes", "-y", action="store_true", help="do not ask for confirmation")
+
     p_doctor = sub.add_parser("doctor", help="diagnose token/keyring/quota on this machine")
     p_doctor.add_argument("--chain", help="status-line command to chain, for the hint")
 
@@ -838,7 +950,11 @@ def main() -> None:
 
     args = parser.parse_args()
 
-    switcher = AgySwitcher()
+    try:
+        switcher = AgySwitcher()
+    except OSError as exc:
+        error_console.print(f"Error preparing agy-swap's data directory: {exc}", markup=False)
+        sys.exit(1)
 
     if not args.command:
         cmd_tui(switcher, args)
@@ -861,6 +977,7 @@ def main() -> None:
         "alias": cmd_alias,
         "tui": cmd_tui,
         "watch": cmd_tui,
+        "setup": cmd_setup,
         "doctor": cmd_doctor,
         "statusline": cmd_statusline,
         "upgrade": cmd_upgrade,
