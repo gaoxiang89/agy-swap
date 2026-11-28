@@ -4,6 +4,8 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
+import psutil
+
 from tests import bootstrap
 
 bootstrap.reset()
@@ -26,6 +28,7 @@ class SwitcherTestCase(unittest.TestCase):
         paths.BACKUP_ROOT.mkdir(parents=True, exist_ok=True)
 
         self._patches = [
+            mock.patch("agyswap.switcher.shared_agy_pids", return_value=[]),
             mock.patch.object(credentials, "read_keyring", return_value=None),
             mock.patch.object(credentials, "write_keyring", return_value=False),
             mock.patch.object(credentials, "email_from_token",
@@ -237,6 +240,47 @@ class ListAndStatusTest(SwitcherTestCase):
 
 
 class SwitchTest(SwitcherTestCase):
+    def test_shared_process_blocks_explicit_and_automatic_switches_before_writing(self):
+        self.set_live_token("alice@example.com")
+        switcher = AgySwitcher()
+        switcher.add_current()
+        bob_token = self.set_live_token("bob@example.com")
+        switcher.add_current()
+        registry = paths.SEQUENCE_FILE.read_bytes()
+
+        with mock.patch("agyswap.switcher.shared_agy_pids", return_value=[42, 49]), \
+             mock.patch.object(credentials, "write_token") as write:
+            for identifier in ("1", None):
+                with self.subTest(identifier=identifier):
+                    with self.assertRaisesRegex(AgyError, r"PIDs: 42, 49"):
+                        switcher.switch(identifier)
+
+        write.assert_not_called()
+        self.assertEqual(paths.TOKEN_PATH.read_text(encoding="utf-8"), bob_token)
+        self.assertEqual(paths.SEQUENCE_FILE.read_bytes(), registry)
+
+    def test_force_skips_detection_during_automatic_rotation(self):
+        self.set_live_token("alice@example.com")
+        switcher = AgySwitcher()
+        switcher.add_current()
+        self.set_live_token("bob@example.com")
+        switcher.add_current()
+
+        with mock.patch("agyswap.switcher.shared_agy_pids", return_value=[42]) as scan:
+            self.assertEqual(switcher.switch(force=True)["active"], "alice@example.com")
+
+        scan.assert_not_called()
+
+    def test_failed_scan_blocks_switch(self):
+        self.set_live_token("alice@example.com")
+        switcher = AgySwitcher()
+        switcher.add_current()
+        with mock.patch("agyswap.switcher.shared_agy_pids", side_effect=psutil.AccessDenied), \
+             mock.patch.object(credentials, "write_token") as write:
+            with self.assertRaisesRegex(AgyError, "Could not check"):
+                switcher.switch("1")
+        write.assert_not_called()
+
     def test_switch_replaces_token_file(self):
         live = self.set_live_token("alice@example.com")
         switcher = AgySwitcher()

@@ -155,9 +155,12 @@ Removing accounts closes gaps in the remaining slot numbers while preserving rot
 
 ### Isolated profiles (`agyswap run`)
 
-`agyswap switch` keeps the historical single-slot model: it rewrites the one
-token that the next plain `agy` will read. That remains the default and is
-unchanged.
+`agyswap switch` rewrites the shared token that the next plain `agy` will
+read. It stops before writing if a running agy session might still refresh
+that token and reports its PID. Exit the listed sessions and retry the switch.
+`agyswap switch --force <account>` bypasses the check and keeps those sessions
+running, so they can still overwrite the shared login on refresh. The check
+is a snapshot of local processes.
 
 When several accounts must stay online at the same time, `agyswap run` gives
 one account a private Gemini root and launches agy against it:

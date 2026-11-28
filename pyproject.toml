@@ -8,6 +8,7 @@ license = { text = "MIT" }
 authors = [{ name = "pr656d" }]
 keywords = ["antigravity", "agy", "gemini", "cli", "accounts", "quota"]
 dependencies = [
+    "psutil>=7.0",
     "rich>=13.0",
     "textual>=1.0",
 ]

@@ -13,9 +13,12 @@ from functools import wraps
 from pathlib import Path
 from typing import Optional
 
+import psutil
+
 from agyswap import credentials, paths, quota
 from agyswap.locking import exclusive_file_lock
 from agyswap.models import Account, SequenceData, now_iso
+from agyswap.processes import shared_agy_pids
 
 
 class AgyError(Exception):
@@ -665,12 +668,14 @@ class AgySwitcher:
         return account
 
     @_registry_mutation
-    def switch(self, identifier: Optional[str] = None) -> dict:
+    def switch(self, identifier: Optional[str] = None, *, force: bool = False) -> dict:
         if identifier is None:
-            return self._rotate()
-        return self._activate(self._resolve_account(identifier))
+            target = self._next_enabled_account()
+        else:
+            target = self._resolve_account(identifier)
+        return self._activate(target, force=force)
 
-    def _rotate(self) -> dict:
+    def _next_enabled_account(self) -> Account:
         enabled = [
             self._seq.accounts[number]
             for number in self._seq.sequence
@@ -686,10 +691,9 @@ class AgySwitcher:
                 (i for i, a in enumerate(enabled) if a.email.lower() == active_email.lower()),
                 -1,
             )
-        target = enabled[(index + 1) % len(enabled)]
-        return self._activate(target)
+        return enabled[(index + 1) % len(enabled)]
 
-    def _activate(self, target: Account) -> dict:
+    def _activate(self, target: Account, *, force: bool) -> dict:
         token = credentials.read_token_backup(target.credential_number, target.email)
         if not token:
             raise AgyError(
@@ -706,6 +710,21 @@ class AgySwitcher:
 
         previous = current_email()
         live = credentials.read_token()[0]
+        if not force:
+            try:
+                pids = shared_agy_pids()
+            except (psutil.Error, OSError, RuntimeError) as exc:
+                raise AgyError(
+                    "Could not check for running agy sessions. Close shared sessions before "
+                    "retrying, or use 'agyswap switch --force' to bypass the check."
+                ) from exc
+            if pids:
+                listed = ", ".join(str(pid) for pid in pids)
+                raise AgyError(
+                    f"Running agy sessions may use shared credentials (PIDs: {listed}). "
+                    f"Close them before switching, or use 'agyswap run {target.number}' "
+                    "to launch an isolated session."
+                )
         if live:
             live_email = credentials.email_from_token(live, allow_network=False)
             owner = self._find_account_by_email(live_email) if live_email else None

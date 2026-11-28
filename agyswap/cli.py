@@ -380,7 +380,7 @@ def cmd_renumber(sw: AgySwitcher, args) -> None:
 
 def cmd_switch(sw: AgySwitcher, args) -> None:
     try:
-        result = sw.switch(args.identifier)
+        result = sw.switch(args.identifier, force=args.force)
     except (AgyError, AccountNotFoundError) as exc:
         console.print(f"[red]Error:[/red] {exc}")
         sys.exit(1)
@@ -388,6 +388,11 @@ def cmd_switch(sw: AgySwitcher, args) -> None:
     console.print(
         f"Switched: [dim]{previous}[/dim] → [bold green]{result['active']}[/bold green]"
     )
+    if args.force:
+        error_console.print(
+            "[yellow]Warning:[/yellow] Skipped the running-session check. "
+            "An existing agy session may overwrite the shared login when it refreshes."
+        )
     if not result.get("targets"):
         console.print(
             "[yellow]Warning:[/yellow] could not write the token to any store. "
@@ -775,6 +780,9 @@ def main() -> None:
 
     p_switch = sub.add_parser("switch", help="switch accounts")
     p_switch.add_argument("identifier", nargs="?", help="account number, email, or alias")
+    p_switch.add_argument(
+        "--force", action="store_true", help="skip the running-session check"
+    )
 
     p_run = sub.add_parser(
         "run",
