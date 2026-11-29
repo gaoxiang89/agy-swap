@@ -80,8 +80,10 @@ Both re-resolve from the recorded git source, so they never swap in the
 macOS-only PyPI release. An install pinned to a tag or commit stays on it;
 re-run the install command with a newer revision, or without one, to move on.
 
-On Windows the upgrade runs in the same window after the `agyswap upgrade`
-launcher exits. Other `agyswap` processes can still hold the launcher open.
+On Windows the upgrade finishes in a separate console window (or in the
+background with a log file over SSH / non-interactive terminals) after the
+`agyswap upgrade` launcher exits, so it never collides with your shell prompt.
+Other `agyswap` processes can still hold the launcher open.
 If uv updates the package and every existing launcher matches the upgraded
 environment, `agyswap upgrade` reports success. For a launcher that needs
 replacement, retry with `uv tool upgrade --reinstall agy-swap` once the

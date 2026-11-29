@@ -21,6 +21,10 @@ from urllib.request import url2pathname
 
 DIST = "agy-swap"
 REPO_URL = "https://github.com/gaoxiang89/agy-swap"
+_SSH_ENV_MARKERS = ("SSH_CONNECTION", "SSH_CLIENT", "SSH_TTY")
+_CREATE_NEW_CONSOLE = getattr(subprocess, "CREATE_NEW_CONSOLE", 0x00000010)
+_CREATE_NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)
+_CREATE_NEW_PROCESS_GROUP = getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0x00000200)
 
 
 class UpgradeError(Exception):
@@ -62,6 +66,13 @@ class Step:
     #: What to tell the user when the step fails.
     retry_hint: str = ""
     uv_prefix: Path | None = None
+
+
+@dataclass(frozen=True)
+class HandOffResult:
+    #: "window" (separate console) or "background" (detached + log file).
+    mode: str
+    log_path: Path | None = None
 
 
 def _dist_info(prefix: Path) -> Path | None:
@@ -231,7 +242,7 @@ def must_hand_off(step: Step, argv0: str | None = None) -> bool:
 
 
 _HELPER = r"""
-import ctypes, filecmp, json, os, subprocess, sys
+import ctypes, filecmp, json, os, subprocess, sys, time
 from importlib.metadata import Distribution
 from pathlib import Path
 
@@ -256,13 +267,17 @@ def uv_launchers_match(prefix, launchers):
 
 job = json.loads(sys.argv[1])
 kernel32 = ctypes.windll.kernel32
+if job.get("new_console"):
+    kernel32.SetConsoleTitleW("agy-swap upgrade")
+    print("Waiting for agyswap to exit...", flush=True)
 handle = kernel32.OpenProcess(0x00100000, False, job["wait_pid"])  # SYNCHRONIZE
 if handle:
     kernel32.WaitForSingleObject(handle, 60000)
     kernel32.CloseHandle(handle)
 env = dict(os.environ)
 env.update(job["env"])
-print(flush=True)
+if job.get("new_console"):
+    print(f"$ {subprocess.list2cmdline(job['argv'])}", flush=True)
 try:
     if job["uv_prefix"]:
         result = subprocess.run(job["argv"], env=env, stderr=subprocess.PIPE)
@@ -283,12 +298,56 @@ except OSError as exc:
     print(exc)
     code = 1
 print("agy-swap: upgrade finished." if code == 0 else job["failed"], flush=True)
+if job.get("new_console"):
+    if code != 0:
+        try:
+            input("\nPress Enter to close...")
+        except (EOFError, OSError):
+            pass
+    else:
+        time.sleep(2)
 sys.exit(code)
 """
 
 
-def hand_off(step: Step, wait_pid: int | None = None) -> None:
-    """Run *step* from a helper once the launcher (our parent) has exited."""
+def _can_open_console() -> bool:
+    """True when the helper can safely display a separate console window."""
+    if sys.platform != "win32":
+        return False
+    if any(os.environ.get(var) for var in _SSH_ENV_MARKERS):
+        return False
+    if os.environ.get("CI"):
+        return False
+    if (os.environ.get("SESSIONNAME") or "").casefold() == "services":
+        return False
+    for stream in (sys.stdin, sys.stdout, sys.stderr):
+        isatty = getattr(stream, "isatty", None)
+        if not callable(isatty) or not isatty():
+            return False
+    return True
+
+
+def _default_log_path() -> Path:
+    data_dir = os.environ.get("AGYSWAP_DATA_DIR")
+    root = Path(data_dir).expanduser() if data_dir else Path.home() / ".agy-swap"
+    return root.resolve() / "cache" / "upgrade.log"
+
+
+def hand_off(
+    step: Step,
+    wait_pid: int | None = None,
+    *,
+    new_console: bool | None = None,
+    log_path: Path | None = None,
+) -> HandOffResult:
+    """Run *step* from a detached helper once the launcher (our parent) has exited.
+
+    The helper must never share the current console with the caller's shell:
+    once ``agyswap.exe`` exits, PowerShell/PSReadLine immediately renders the
+    next prompt and caches its cursor row, so any asynchronous output written
+    to the same ConPTY corrupts subsequent input and prompt rendering.
+    """
+    use_console = _can_open_console() if new_console is None else new_console
     job = {
         "wait_pid": os.getppid() if wait_pid is None else wait_pid,
         "argv": step.argv,
@@ -296,14 +355,48 @@ def hand_off(step: Step, wait_pid: int | None = None) -> None:
         "failed": f"agy-swap: upgrade failed. {step.retry_hint}",
         "uv_prefix": str(step.uv_prefix) if step.uv_prefix else None,
         "launchers": [str(path) for path in step.replaces],
+        "new_console": use_console,
     }
     # The base interpreter, not the tool environment's: the helper must import
     # nothing from the files it is about to replace.
     python = getattr(sys, "_base_executable", None) or sys.executable
+    cmd = [python, "-c", _HELPER, json.dumps(job)]
+
+    if use_console:
+        try:
+            subprocess.Popen(
+                cmd,
+                close_fds=True,
+                creationflags=_CREATE_NEW_CONSOLE | _CREATE_NEW_PROCESS_GROUP,
+            )
+        except OSError as exc:
+            raise UpgradeError(f"could not start the upgrade helper: {exc}") from exc
+        return HandOffResult(mode="window")
+
+    target_log = _default_log_path() if log_path is None else log_path
+    log_fh = None
+    recorded_log: Path | None = None
     try:
-        subprocess.Popen([python, "-c", _HELPER, json.dumps(job)], close_fds=True)
+        target_log.parent.mkdir(parents=True, exist_ok=True)
+        log_fh = target_log.open("wb")
+        recorded_log = target_log
+    except OSError:
+        log_fh = None
+    try:
+        subprocess.Popen(
+            cmd,
+            stdin=subprocess.DEVNULL,
+            stdout=log_fh if log_fh is not None else subprocess.DEVNULL,
+            stderr=subprocess.STDOUT if log_fh is not None else subprocess.DEVNULL,
+            close_fds=True,
+            creationflags=_CREATE_NO_WINDOW | _CREATE_NEW_PROCESS_GROUP,
+        )
     except OSError as exc:
         raise UpgradeError(f"could not start the upgrade helper: {exc}") from exc
+    finally:
+        if log_fh is not None:
+            log_fh.close()
+    return HandOffResult(mode="background", log_path=recorded_log)
 
 
 def run(step: Step) -> int:

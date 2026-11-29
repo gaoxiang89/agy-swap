@@ -813,11 +813,22 @@ def cmd_upgrade(sw, args) -> None:
             continue
         try:
             if upgrade.must_hand_off(step):
-                upgrade.hand_off(step)
-                console.print(
-                    "[dim]Windows cannot replace agyswap.exe while it is running, so "
-                    "the upgrade finishes in this window right after agyswap exits.[/dim]"
-                )
+                handoff = upgrade.hand_off(step)
+                if handoff.mode == "window":
+                    console.print(
+                        "[dim]Windows cannot replace agyswap.exe while it is running, so "
+                        "the upgrade finishes in a separate window right after agyswap exits.[/dim]"
+                    )
+                else:
+                    console.print(
+                        "[dim]Windows cannot replace agyswap.exe while it is running, so "
+                        "the upgrade finishes in the background right after agyswap exits.[/dim]"
+                    )
+                    if handoff.log_path is not None:
+                        console.print(
+                            f"Log: {handoff.log_path}",
+                            style="dim", markup=False, highlight=False, soft_wrap=True,
+                        )
                 return
             code = upgrade.run(step)
         except upgrade.UpgradeError as exc:

@@ -161,11 +161,79 @@ class HandOffTest(unittest.TestCase):
         with mock.patch.object(sys, "platform", "linux"):
             self.assertFalse(upgrade.must_hand_off(self.step, "C:/bin/agyswap"))
 
+    def test_can_open_console_detection(self):
+        tty = mock.Mock()
+        tty.isatty.return_value = True
+        not_tty = mock.Mock()
+        not_tty.isatty.return_value = False
+
+        with mock.patch.object(sys, "platform", "win32"), \
+                mock.patch.object(sys, "stdin", tty), \
+                mock.patch.object(sys, "stdout", tty), \
+                mock.patch.object(sys, "stderr", tty), \
+                mock.patch.dict(os.environ, {"SESSIONNAME": "Console"}, clear=True):
+            self.assertTrue(upgrade._can_open_console())
+
+            for var in ("SSH_CONNECTION", "SSH_CLIENT", "SSH_TTY", "CI"):
+                with mock.patch.dict(os.environ, {var: "1"}):
+                    self.assertFalse(upgrade._can_open_console(), var)
+
+            with mock.patch.dict(os.environ, {"SESSIONNAME": "Services"}):
+                self.assertFalse(upgrade._can_open_console())
+
+            with mock.patch.object(sys, "stdout", not_tty):
+                self.assertFalse(upgrade._can_open_console())
+
+        with mock.patch.object(sys, "platform", "linux"), \
+                mock.patch.object(sys, "stdin", tty), \
+                mock.patch.object(sys, "stdout", tty), \
+                mock.patch.object(sys, "stderr", tty), \
+                mock.patch.dict(os.environ, {}, clear=True):
+            self.assertFalse(upgrade._can_open_console())
+
+    def test_hand_off_window_mode_uses_separate_console(self):
+        with mock.patch.object(upgrade.subprocess, "Popen") as spawn:
+            result = upgrade.hand_off(self.step, wait_pid=1234, new_console=True)
+        self.assertEqual(result, upgrade.HandOffResult(mode="window"))
+        kwargs = spawn.call_args.kwargs
+        self.assertEqual(
+            kwargs["creationflags"],
+            upgrade._CREATE_NEW_CONSOLE | upgrade._CREATE_NEW_PROCESS_GROUP,
+        )
+        self.assertTrue(kwargs["close_fds"])
+        self.assertNotIn("stdin", kwargs)
+        self.assertNotIn("stdout", kwargs)
+        self.assertNotIn("stderr", kwargs)
+        job = json.loads(spawn.call_args.args[0][3])
+        self.assertTrue(job["new_console"])
+        self.assertEqual(job["wait_pid"], 1234)
+
+    def test_hand_off_background_mode_detaches_from_console_and_logs(self):
+        with tempfile.TemporaryDirectory(prefix="agyswap-handoff-") as directory:
+            log_path = Path(directory) / "logs" / "upgrade.log"
+            with mock.patch.object(upgrade.subprocess, "Popen") as spawn:
+                result = upgrade.hand_off(
+                    self.step, wait_pid=1234, new_console=False, log_path=log_path
+                )
+            self.assertEqual(result, upgrade.HandOffResult(mode="background", log_path=log_path))
+            kwargs = spawn.call_args.kwargs
+            self.assertEqual(
+                kwargs["creationflags"],
+                upgrade._CREATE_NO_WINDOW | upgrade._CREATE_NEW_PROCESS_GROUP,
+            )
+            self.assertTrue(kwargs["close_fds"])
+            self.assertEqual(kwargs["stdin"], subprocess.DEVNULL)
+            self.assertEqual(kwargs["stderr"], subprocess.STDOUT)
+            self.assertTrue(kwargs["stdout"].closed)
+            job = json.loads(spawn.call_args.args[0][3])
+            self.assertFalse(job["new_console"])
+
     @unittest.skipUnless(sys.platform == "win32", "the helper waits with Win32 APIs")
     def test_helper_waits_for_the_launcher_then_runs_the_step(self):
         tmp = Path(tempfile.mkdtemp(prefix="agyswap-handoff-"))
         self.addCleanup(shutil.rmtree, tmp, True)
         marker = tmp / "ran.txt"
+        log_path = tmp / "upgrade.log"
         launcher = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(2)"])
         started = time.monotonic()
         step = upgrade.Step(
@@ -173,14 +241,20 @@ class HandOffTest(unittest.TestCase):
              f"import os, time; open({str(marker)!r}, 'w').write(os.environ['AGYSWAP_T'] + ' ' + str(time.monotonic()))"],
             {"AGYSWAP_T": "ok"},
         )
-        upgrade.hand_off(step, wait_pid=launcher.pid)
+        handoff = upgrade.hand_off(
+            step, wait_pid=launcher.pid, new_console=False, log_path=log_path
+        )
+        self.assertEqual(handoff, upgrade.HandOffResult(mode="background", log_path=log_path))
         launcher.wait()
         deadline = time.monotonic() + 20
-        while not marker.exists() and time.monotonic() < deadline:
+        while (not marker.exists()
+               or "upgrade finished" not in log_path.read_text(encoding="utf-8", errors="replace")) \
+                and time.monotonic() < deadline:
             time.sleep(0.1)
         self.assertTrue(marker.exists(), "helper never ran the step")
         self.assertGreaterEqual(time.monotonic() - started, 2)
         self.assertTrue(marker.read_text(encoding="utf-8").startswith("ok "))
+        self.assertIn("agy-swap: upgrade finished.", log_path.read_text(encoding="utf-8"))
 
     @unittest.skipUnless(sys.platform == "win32", "the helper waits with Win32 APIs")
     def test_uv_sharing_error_is_recovered_only_for_matching_launchers(self):
@@ -215,7 +289,9 @@ class HandOffTest(unittest.TestCase):
                     uv_prefix=install.prefix,
                 )
                 with mock.patch.object(upgrade.subprocess, "Popen") as spawn:
-                    upgrade.hand_off(step, wait_pid=0)
+                    upgrade.hand_off(
+                        step, wait_pid=0, new_console=False, log_path=root / "upgrade.log"
+                    )
                 return subprocess.run(spawn.call_args.args[0], capture_output=True, text=True)
 
             result = run_helper(launchers, sharing)
@@ -237,13 +313,15 @@ class HandOffTest(unittest.TestCase):
 
 
 class CommandTest(unittest.TestCase):
-    def _run(self, install, steps, *argv):
+    def _run(self, install, steps, *argv, hand_off_result=None):
         from agyswap import cli
 
+        must_hand_off = hand_off_result is not None
         with mock.patch.object(upgrade, "detect", return_value=install), \
                 mock.patch.object(upgrade, "plan", return_value=steps), \
                 mock.patch.object(upgrade, "run", return_value=0) as run, \
-                mock.patch.object(upgrade, "must_hand_off", return_value=False), \
+                mock.patch.object(upgrade, "must_hand_off", return_value=must_hand_off), \
+                mock.patch.object(upgrade, "hand_off", return_value=hand_off_result), \
                 mock.patch.object(cli.console, "print") as printed, \
                 mock.patch.object(sys, "argv", ["agyswap", "upgrade", *argv]), \
                 mock.patch.object(cli, "AgySwitcher"):
@@ -272,6 +350,30 @@ class CommandTest(unittest.TestCase):
         install = upgrade.Install(prefix=Path("p"), manager="uv", pinned="v0.2.0")
         _code, _run, text = self._run(install, [upgrade.Step(["uv"])], "--dry-run")
         self.assertIn("v0.2.0", text)
+
+    def test_windows_hand_off_window_mode_reports_separate_window(self):
+        install = upgrade.Install(prefix=Path("p"), manager="uv")
+        code, run, text = self._run(
+            install,
+            [upgrade.Step(["uv", "tool", "upgrade", "agy-swap"])],
+            hand_off_result=upgrade.HandOffResult(mode="window"),
+        )
+        self.assertEqual(code, 0)
+        run.assert_not_called()
+        self.assertIn("separate window", text)
+
+    def test_windows_hand_off_background_mode_reports_log_path(self):
+        install = upgrade.Install(prefix=Path("p"), manager="uv")
+        log_path = Path("C:/Users/alice/.agy-swap/cache/upgrade.log")
+        code, run, text = self._run(
+            install,
+            [upgrade.Step(["uv", "tool", "upgrade", "agy-swap"])],
+            hand_off_result=upgrade.HandOffResult(mode="background", log_path=log_path),
+        )
+        self.assertEqual(code, 0)
+        run.assert_not_called()
+        self.assertIn("background", text)
+        self.assertIn(str(log_path), text)
 
 
 if __name__ == "__main__":
