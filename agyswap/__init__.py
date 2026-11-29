@@ -8,4 +8,26 @@ try:  # keep the reported version in lock-step with the installed distribution
 except Exception:  # pragma: no cover - very old interpreters
     __version__ = "0.6.0"
 
-__all__ = ["__version__"]
+
+def configure_stdio() -> None:
+    """Force UTF-8 stdio so a non-UTF-8 Windows locale cannot raise on output.
+
+    agy-swap prints characters outside the legacy code pages (``✓``, ``━``,
+    ``↻``).  On a GBK/CP936 machine any stdout that is not a real console --
+    pipes, redirections, Git Bash, SSH -- is encoded cp936, and writing those
+    characters raises ``UnicodeEncodeError``.  Reconfiguring the streams in
+    place fixes every consumer, including objects that captured the stream
+    before this ran.
+    """
+    import sys
+
+    for stream in (sys.stdin, sys.stdout, sys.stderr):
+        try:
+            reconfigure = getattr(stream, "reconfigure", None)
+            if callable(reconfigure):
+                reconfigure(encoding="utf-8", errors="replace")
+        except Exception:
+            pass
+
+
+__all__ = ["__version__", "configure_stdio"]

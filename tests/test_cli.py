@@ -579,6 +579,104 @@ class LoginCliTest(unittest.TestCase):
                     self.assertEqual(paths.SEQUENCE_FILE.read_bytes(), registry)
 
 
+class HookStatusTest(unittest.TestCase):
+    """``agyswap doctor`` reports the statusLine that is actually configured."""
+
+    def setUp(self):
+        bootstrap.reset()
+
+    def _write_settings(self, path: Path, block) -> None:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(json.dumps({"statusLine": block}), encoding="utf-8")
+
+    def test_no_settings_files_means_no_hooks(self):
+        self.assertEqual(statusline.hook_status(), [])
+
+    def test_settings_without_statusline_block_means_no_hooks(self):
+        paths.GEMINI_DIR.mkdir(parents=True, exist_ok=True)
+        (paths.GEMINI_DIR / "settings.json").write_text('{"model": "x"}', encoding="utf-8")
+        self.assertEqual(statusline.hook_status(), [])
+
+    def test_unreadable_settings_file_is_skipped(self):
+        paths.GEMINI_DIR.mkdir(parents=True, exist_ok=True)
+        (paths.GEMINI_DIR / "settings.json").write_text("not json", encoding="utf-8")
+        self.assertEqual(statusline.hook_status(), [])
+
+    def test_agyswap_wrapper_is_wired(self):
+        for command in ("agy-statusline", "agy-statusline.cmd",
+                        "agyswap statusline", "C:/bin/agyswap-statusline.exe"):
+            with self.subTest(command=command):
+                self.assertTrue(statusline._is_agyswap_hook(command))
+
+    def test_foreign_command_is_not_wired(self):
+        self.assertFalse(statusline._is_agyswap_hook("agy-tps-statusline"))
+
+    def test_hook_entry_reports_command_and_wiring(self):
+        self._write_settings(
+            paths.AGY_CLI_DIR / "settings.json",
+            {"type": "command", "command": "agy-tps-statusline", "enabled": True},
+        )
+        entries = statusline.hook_status()
+        self.assertEqual(len(entries), 1)
+        self.assertEqual(entries[0]["command"], "agy-tps-statusline")
+        self.assertFalse(entries[0]["wired"])
+        self.assertTrue(entries[0]["enabled"])
+        self.assertEqual(entries[0]["path"], paths.AGY_CLI_DIR / "settings.json")
+
+    def test_both_settings_files_are_reported(self):
+        self._write_settings(
+            paths.AGY_CLI_DIR / "settings.json",
+            {"command": "agy-statusline", "enabled": True},
+        )
+        self._write_settings(
+            paths.GEMINI_DIR / "settings.json",
+            {"command": "other-tool", "enabled": False},
+        )
+        entries = statusline.hook_status()
+        self.assertEqual(len(entries), 2)
+        self.assertTrue(entries[0]["wired"])
+        self.assertFalse(entries[1]["wired"])
+        self.assertFalse(entries[1]["enabled"])
+
+    def test_disabled_hook_defaults_to_enabled_when_key_missing(self):
+        self._write_settings(paths.GEMINI_DIR / "settings.json", {"command": "agy-statusline"})
+        self.assertTrue(statusline.hook_status()[0]["enabled"])
+
+
+class ConfigureStdioTest(unittest.TestCase):
+    def test_streams_end_up_utf8_with_replace_errors(self):
+        from agyswap import configure_stdio
+
+        configure_stdio()
+        for stream in (sys.stdout, sys.stderr):
+            if hasattr(stream, "encoding") and stream.encoding:
+                self.assertEqual(stream.encoding.lower().replace("-", ""), "utf8")
+                self.assertEqual(stream.errors, "replace")
+
+    def test_reconfigure_is_idempotent_and_survives_streamless(self):
+        from agyswap import configure_stdio
+
+        configure_stdio()
+        configure_stdio()
+        with mock.patch.object(sys, "stdout", object()):
+            configure_stdio()  # a stream without reconfigure must not raise
+
+    def test_unicode_output_survives_a_gbk_pipe(self):
+        """The original bug: ``agyswap list`` crashed writing ✓ to a cp936 pipe."""
+        import io
+
+        from agyswap import configure_stdio
+
+        pipe = io.TextIOWrapper(io.BytesIO(), encoding="cp936")
+        with self.assertRaises(UnicodeEncodeError):
+            pipe.write("✓")
+
+        pipe = io.TextIOWrapper(io.BytesIO(), encoding="cp936")
+        with mock.patch.object(sys, "stdout", pipe):
+            configure_stdio()
+            pipe.write("✓ ━ ↻")  # reconfigured in place: no raise
+
+
 class AgyExecutableTest(unittest.TestCase):
     def test_agy_exe_override_wins(self):
         tmp = Path(tempfile.mkdtemp(prefix="agyswap-agy-"))

@@ -29,22 +29,14 @@ import subprocess
 import sys
 from typing import Optional
 
-from agyswap import quota
+from agyswap import configure_stdio, quota
 from agyswap.timeutil import format_duration, parse_iso_ts
 import time
 
 
 def _configure_stdio() -> None:
     """Force UTF-8 so Windows' GBK/CP936 console cannot raise on us."""
-    for stream, kwargs in (
-        (sys.stdin, {"encoding": "utf-8", "errors": "replace"}),
-        (sys.stdout, {"encoding": "utf-8", "errors": "replace"}),
-    ):
-        try:
-            if hasattr(stream, "reconfigure"):
-                stream.reconfigure(**kwargs)
-        except Exception:
-            pass
+    configure_stdio()
 
 
 def _run_chain(command: str, raw: str) -> str:
@@ -107,6 +99,47 @@ def _summary_line(data: dict) -> str:
     if not parts:
         return ""
     return "  ".join(parts)
+
+
+def _is_agyswap_hook(command: str) -> bool:
+    """True when a statusLine command routes through agy-swap's capture."""
+    lowered = command.lower()
+    return "agyswap" in lowered or "agy-statusline" in lowered
+
+
+def hook_status() -> list[dict]:
+    """The statusLine wiring in every settings file agy might read.
+
+    agy-swap's quota data only exists when agy's status-line push reaches
+    :func:`quota.statusline_capture`, so ``agyswap doctor`` reports what is
+    actually configured rather than repeating setup instructions.  Both
+    candidate settings files are inspected: agy builds have lived in either
+    layout, and only the file on disk knows which one this install uses.
+    """
+    from agyswap import paths
+
+    entries: list[dict] = []
+    for path in (paths.AGY_CLI_DIR / "settings.json", paths.GEMINI_DIR / "settings.json"):
+        try:
+            data = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, UnicodeError, ValueError):
+            continue
+        if not isinstance(data, dict):
+            continue
+        block = data.get("statusLine")
+        if not isinstance(block, dict):
+            continue
+        command = block.get("command")
+        command = command if isinstance(command, str) else ""
+        entries.append(
+            {
+                "path": path,
+                "command": command,
+                "enabled": bool(block.get("enabled", True)),
+                "wired": _is_agyswap_hook(command),
+            }
+        )
+    return entries
 
 
 def _agyswap_executable() -> str:

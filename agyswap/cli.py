@@ -9,7 +9,7 @@ import time
 from pathlib import Path
 from typing import Optional
 
-from agyswap import __version__, credentials, paths, quota, winenv
+from agyswap import __version__, configure_stdio, credentials, paths, quota, winenv
 from agyswap.switcher import AccountNotFoundError, AgyError, AgySwitcher, current_email
 from agyswap.timeutil import format_duration, parse_iso_ts
 
@@ -692,17 +692,40 @@ def cmd_doctor(sw: AgySwitcher, args) -> None:
     else:
         table.add_row("quota cache", "[dim]empty — no samples yet[/dim]")
 
-    statusline_command = (
-        f'python -m agyswap.statusline --chain "{args.chain}"'
-        if getattr(args, "chain", None)
-        else "python -m agyswap.statusline"
-    )
-
     console.print(table)
-    console.print(
-        "\n[dim]Status-line hook — quota with no token and no network:[/dim]\n"
-        f'  settings.json → statusLine.command = "{statusline_command}"'
-    )
+
+    from agyswap.statusline import hook_status
+    from rich.markup import escape
+
+    hooks = hook_status()
+    wired = [hook for hook in hooks if hook["wired"] and hook["enabled"]]
+    if wired:
+        hook = wired[0]
+        console.print(
+            f"\n[green]Status-line hook active:[/green] \"{escape(hook['command'])}\""
+            f" [dim]({escape(str(hook['path']))}) — quota updates itself while agy runs.[/dim]",
+            highlight=False, soft_wrap=True,
+        )
+    elif hooks:
+        hook = hooks[0]
+        note = "" if hook["enabled"] else " [dim](disabled)[/dim]"
+        console.print(
+            f"\n[yellow]A status line is configured but does not route through "
+            f"agy-swap:[/yellow] \"{escape(hook['command'])}\"{note}\n"
+            f"  [dim]({escape(str(hook['path']))})[/dim]\n"
+            "  Quota reaches agy-swap only if that command forwards agy's JSON to it.\n"
+            "  To chain it explicitly:\n"
+            f"  [bold]agyswap statusline --setup --install --chain "
+            f"\"{escape(hook['command'])}\"[/bold]",
+            highlight=False, soft_wrap=True,
+        )
+    else:
+        console.print(
+            "\n[dim]No status-line hook configured — quota with no token and no network:\n"
+            "  run[/dim] [bold]agyswap statusline --setup --install[/bold] "
+            "[dim]and paste the printed statusLine block into settings.json[/dim]",
+            highlight=False, soft_wrap=True,
+        )
 
     _file_only_hint()
 
@@ -860,6 +883,11 @@ def cmd_upgrade(sw, args) -> None:
 
 
 def main() -> None:
+    # First thing: stdout may be a cp936/cp850 pipe (Git Bash, SSH, redirection)
+    # on a non-UTF-8 Windows machine, and every command prints characters those
+    # code pages cannot encode.  Reconfiguring in place also fixes the
+    # module-level rich Consoles, which write through the same stream objects.
+    configure_stdio()
     parser = argparse.ArgumentParser(
         prog="agyswap",
         description="Multi-account switcher for Antigravity CLI (agy)",
