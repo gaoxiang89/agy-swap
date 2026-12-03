@@ -61,6 +61,28 @@ def _is_isolated(process: psutil.Process, shared_roots: set[Path]) -> bool:
     return file_only.lower() in {"1", "true"}
 
 
+def terminate_pids(pids: list[int], timeout: float = 5.0) -> None:
+    """Ask the processes to exit, then force-kill any that outlive *timeout*."""
+    processes = []
+    for pid in pids:
+        try:
+            processes.append(psutil.Process(pid))
+        except psutil.NoSuchProcess:
+            continue
+    for process in processes:
+        try:
+            process.terminate()
+        except psutil.NoSuchProcess:
+            continue
+    _, alive = psutil.wait_procs(processes, timeout=timeout)
+    for process in alive:
+        try:
+            process.kill()
+        except psutil.NoSuchProcess:
+            continue
+    psutil.wait_procs(alive, timeout=timeout)
+
+
 def shared_agy_pids() -> list[int]:
     """List same-user agy processes whose credentials may be shared."""
     names = {"agy", "agy.exe"}

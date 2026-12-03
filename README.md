@@ -163,11 +163,17 @@ that token and reports its PID. Only sessions confirmed to use both an
 isolated directory and file-only credentials are allowed to keep running;
 unreadable or ambiguous process information fails closed and blocks the
 switch. Exit the listed sessions and retry the switch.
+`agyswap switch --kill <account>` closes the listed sessions for you (a normal
+terminate request, then a force-kill if one ignores it) and then switches. It
+fails before touching the token if a session survives, so you can still close
+it manually.
+
 `agyswap switch --force <account>` bypasses the check and keeps those sessions
 running, so they can still overwrite the shared login on refresh. The check
 is only a snapshot of local processes, not a lock, so it cannot cover sessions
 started afterward. For long-running or concurrent multi-account work, use
 separate `agyswap run` profiles rather than relying on `switch --force`.
+`--kill` and `--force` cannot be combined.
 
 When several accounts must stay online at the same time, `agyswap run` gives
 one account a private Gemini root and launches agy against it:

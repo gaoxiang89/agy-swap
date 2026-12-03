@@ -18,7 +18,7 @@ import psutil
 from agyswap import credentials, paths, quota
 from agyswap.locking import exclusive_file_lock
 from agyswap.models import Account, SequenceData, now_iso
-from agyswap.processes import shared_agy_pids
+from agyswap.processes import shared_agy_pids, terminate_pids
 
 
 class AgyError(Exception):
@@ -731,14 +731,25 @@ class AgySwitcher:
         return account
 
     @_registry_mutation
-    def switch(self, identifier: Optional[str] = None, *, force: bool = False) -> dict:
-        if not force:
+    def switch(
+        self,
+        identifier: Optional[str] = None,
+        *,
+        force: bool = False,
+        kill_running: bool = False,
+    ) -> dict:
+        killed: list[int] = []
+        if kill_running:
+            killed = self._close_shared_agy()
+        elif not force:
             self._ensure_shared_agy_idle()
         if identifier is None:
             target = self._next_enabled_account()
         else:
             target = self._resolve_account(identifier)
-        return self._activate(target)
+        result = self._activate(target)
+        result["killed"] = killed
+        return result
 
     @staticmethod
     def _ensure_shared_agy_idle() -> None:
@@ -750,8 +761,25 @@ class AgySwitcher:
         if pids:
             listed = ", ".join(str(pid) for pid in pids)
             raise AgyError(f"Running agy sessions may use shared credentials (PIDs: {listed}). "
-                           "Close them before retrying, or use 'agyswap run <account>' "
+                           "Close them before retrying, or use 'agyswap switch --kill' "
+                           "to close them automatically, or 'agyswap run <account>' "
                            "to launch an isolated session.")
+
+    @staticmethod
+    def _close_shared_agy() -> list[int]:
+        try:
+            pids = shared_agy_pids()
+            if not pids:
+                return []
+            terminate_pids(pids)
+            remaining = shared_agy_pids()
+        except (psutil.Error, OSError, RuntimeError) as exc:
+            raise AgyError(f"Could not close running agy sessions: {exc}") from exc
+        if remaining:
+            listed = ", ".join(str(pid) for pid in remaining)
+            raise AgyError(f"Could not close agy sessions (PIDs: {listed}). "
+                           "Close them manually before retrying.")
+        return pids
 
     def _next_enabled_account(self) -> Account:
         enabled = [

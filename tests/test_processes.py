@@ -74,3 +74,24 @@ class SharedAgyProcessesTest(unittest.TestCase):
         exited = self._process(2, "acp")
         exited.cmdline.side_effect = psutil.NoSuchProcess(2)
         self.assertEqual(self._scan([inaccessible, exited]), [1])
+
+
+class TerminatePidsTest(unittest.TestCase):
+    def _process(self, pid):
+        return mock.Mock(pid=pid)
+
+    def test_terminates_and_force_kills_survivors(self):
+        polite = self._process(1)
+        stubborn = self._process(2)
+        gone = self._process(3)
+        gone.terminate.side_effect = psutil.NoSuchProcess(3)
+
+        with mock.patch.object(psutil, "Process", side_effect=[polite, stubborn, gone]), \
+             mock.patch.object(psutil, "wait_procs",
+                               side_effect=[([polite], [stubborn]), ([stubborn], [])]) as wait:
+            processes.terminate_pids([1, 2, 3])
+
+        polite.terminate.assert_called_once_with()
+        stubborn.terminate.assert_called_once_with()
+        stubborn.kill.assert_called_once_with()
+        self.assertEqual(wait.call_count, 2)

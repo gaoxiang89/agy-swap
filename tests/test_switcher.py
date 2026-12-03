@@ -271,6 +271,38 @@ class SwitchTest(SwitcherTestCase):
 
         scan.assert_not_called()
 
+    def test_kill_closes_running_sessions_then_switches(self):
+        self.set_live_token("alice@example.com")
+        switcher = AgySwitcher()
+        switcher.add_current()
+        self.set_live_token("bob@example.com")
+        switcher.add_current()
+
+        with mock.patch("agyswap.switcher.shared_agy_pids",
+                        side_effect=[[42, 49], []]), \
+             mock.patch("agyswap.switcher.terminate_pids") as terminate:
+            result = switcher.switch("1", kill_running=True)
+
+        terminate.assert_called_once_with([42, 49])
+        self.assertEqual(result["killed"], [42, 49])
+        self.assertEqual(result["active"], "alice@example.com")
+
+    def test_kill_fails_closed_when_sessions_survive(self):
+        self.set_live_token("alice@example.com")
+        switcher = AgySwitcher()
+        switcher.add_current()
+        self.set_live_token("bob@example.com")
+        switcher.add_current()
+
+        with mock.patch("agyswap.switcher.shared_agy_pids",
+                        side_effect=[[42], [42]]), \
+             mock.patch("agyswap.switcher.terminate_pids"), \
+             mock.patch.object(credentials, "write_token") as write:
+            with self.assertRaisesRegex(AgyError, r"PIDs: 42"):
+                switcher.switch("1", kill_running=True)
+
+        write.assert_not_called()
+
     def test_failed_scan_blocks_switch(self):
         self.set_live_token("alice@example.com")
         switcher = AgySwitcher()

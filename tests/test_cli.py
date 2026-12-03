@@ -422,17 +422,35 @@ class SwitchCliTest(unittest.TestCase):
             "active": "bob@example.com",
             "targets": ["token"],
         }
-        args = mock.Mock(identifier="2", force=True)
+        args = mock.Mock(identifier="2", force=True, kill_running=False)
 
         with mock.patch.object(cli, "console"), \
              mock.patch.object(cli, "error_console") as errors:
             cli.cmd_switch(switcher, args)
 
-        switcher.switch.assert_called_once_with("2", force=True)
+        switcher.switch.assert_called_once_with("2", force=True, kill_running=False)
         self.assertIn(
             "may overwrite the shared login",
             errors.print.call_args.args[0],
         )
+
+    def test_kill_is_forwarded_and_reports_closed_sessions(self):
+        switcher = mock.Mock()
+        switcher.switch.return_value = {
+            "previous": "alice@example.com",
+            "active": "bob@example.com",
+            "targets": ["token"],
+            "killed": [42, 49],
+        }
+        args = mock.Mock(identifier="2", force=False, kill_running=True)
+
+        with mock.patch.object(cli, "console") as out, \
+             mock.patch.object(cli, "_warn_missing_token_copies"):
+            cli.cmd_switch(switcher, args)
+
+        switcher.switch.assert_called_once_with("2", force=False, kill_running=True)
+        printed = " ".join(str(call.args[0]) for call in out.print.call_args_list)
+        self.assertIn("42, 49", printed)
 
     def test_parser_accepts_force_before_the_identifier(self):
         with mock.patch.object(cli, "cmd_switch") as handler, mock.patch.object(
@@ -443,6 +461,25 @@ class SwitchCliTest(unittest.TestCase):
         args = handler.call_args.args[1]
         self.assertEqual(args.identifier, "2")
         self.assertTrue(args.force)
+        self.assertFalse(args.kill_running)
+
+    def test_parser_accepts_kill(self):
+        with mock.patch.object(cli, "cmd_switch") as handler, mock.patch.object(
+            cli.sys, "argv", ["agyswap", "switch", "--kill", "2"]
+        ):
+            cli.main()
+
+        args = handler.call_args.args[1]
+        self.assertEqual(args.identifier, "2")
+        self.assertTrue(args.kill_running)
+        self.assertFalse(args.force)
+
+    def test_force_and_kill_are_mutually_exclusive(self):
+        with mock.patch.object(cli, "cmd_switch"), mock.patch.object(
+            cli.sys, "argv", ["agyswap", "switch", "--force", "--kill", "2"]
+        ), mock.patch.object(cli, "error_console"):
+            with self.assertRaises(SystemExit):
+                cli.main()
 
 
 class LoginCliTest(unittest.TestCase):

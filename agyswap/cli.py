@@ -460,10 +460,18 @@ def cmd_renumber(sw: AgySwitcher, args) -> None:
 
 def cmd_switch(sw: AgySwitcher, args) -> None:
     try:
-        result = sw.switch(args.identifier, force=args.force)
+        result = sw.switch(
+            args.identifier,
+            force=args.force,
+            kill_running=getattr(args, "kill_running", False),
+        )
     except (AgyError, AccountNotFoundError) as exc:
         console.print(f"[red]Error:[/red] {exc}")
         sys.exit(1)
+    killed = result.get("killed") or []
+    if killed:
+        listed = ", ".join(str(pid) for pid in killed)
+        console.print(f"[yellow]Closed[/yellow] running agy session(s): {listed}")
     previous = result["previous"] or "(none)"
     console.print(
         f"Switched: [dim]{previous}[/dim] → [bold green]{result['active']}[/bold green]"
@@ -898,8 +906,15 @@ def main() -> None:
 
     p_switch = sub.add_parser("switch", help="switch accounts")
     p_switch.add_argument("identifier", nargs="?", help="account number, email, or alias")
-    p_switch.add_argument(
+    switch_running = p_switch.add_mutually_exclusive_group()
+    switch_running.add_argument(
         "--force", action="store_true", help="skip the running-session check"
+    )
+    switch_running.add_argument(
+        "--kill",
+        dest="kill_running",
+        action="store_true",
+        help="close running agy sessions before switching",
     )
 
     p_run = sub.add_parser(
