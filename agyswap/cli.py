@@ -541,6 +541,65 @@ def cmd_tui(sw: AgySwitcher, args) -> None:
     run_tui(sw, start_watch=getattr(args, "command", "") == "watch")
 
 
+def _print_statusline_hooks(target: Console, chain_hint: str = "") -> None:
+    """Report the statusLine wiring in every settings file agy might read.
+
+    Each file gets its own line so two settings.json files cannot hide each
+    other, and a hook that is wired but disabled is named as such instead of
+    being reported as a foreign command.
+    """
+    from agyswap.statusline import hook_status
+    from rich.markup import escape
+
+    hooks = hook_status()
+    if not hooks:
+        setup = "agyswap statusline --setup --install"
+        if chain_hint:
+            setup += f' --chain "{chain_hint}"'
+        target.print(
+            "\n[dim]No status-line hook configured — quota with no token and no network:\n"
+            f"  run[/dim] [bold]{escape(setup)}[/bold] "
+            "[dim]and paste the printed statusLine block into settings.json[/dim]",
+            highlight=False, soft_wrap=True,
+        )
+        return
+
+    target.print()
+    foreign = None
+    for hook in hooks:
+        command = escape(hook["command"])
+        path = escape(str(hook["path"]))
+        if hook["wired"] and hook["enabled"]:
+            target.print(
+                f'[green]Status-line hook active:[/green] "{command}" '
+                f"[dim]({path}) — quota updates itself while agy runs.[/dim]",
+                highlight=False, soft_wrap=True,
+            )
+        elif hook["wired"]:
+            target.print(
+                f'[yellow]Status-line hook wired to agy-swap but disabled:[/yellow] '
+                f'"{command}" [dim]({path})[/dim]\n'
+                "  agy pushes no quota until it is enabled.",
+                highlight=False, soft_wrap=True,
+            )
+        else:
+            foreign = foreign or hook
+            target.print(
+                f'[yellow]Status line does not route through agy-swap:[/yellow] '
+                f'"{command}" [dim]({path})[/dim]',
+                highlight=False, soft_wrap=True,
+            )
+
+    if foreign is not None:
+        target.print(
+            "  Quota reaches agy-swap only if that command forwards agy's JSON to it.\n"
+            "  To chain it explicitly:\n"
+            f"  [bold]agyswap statusline --setup --install --chain "
+            f"\"{escape(foreign['command'])}\"[/bold]",
+            highlight=False, soft_wrap=True,
+        )
+
+
 def cmd_doctor(sw: AgySwitcher, args) -> None:
     """Print what agy-swap can actually see on this machine."""
     from agyswap.timeutil import format_duration
@@ -694,38 +753,7 @@ def cmd_doctor(sw: AgySwitcher, args) -> None:
 
     console.print(table)
 
-    from agyswap.statusline import hook_status
-    from rich.markup import escape
-
-    hooks = hook_status()
-    wired = [hook for hook in hooks if hook["wired"] and hook["enabled"]]
-    if wired:
-        hook = wired[0]
-        console.print(
-            f"\n[green]Status-line hook active:[/green] \"{escape(hook['command'])}\""
-            f" [dim]({escape(str(hook['path']))}) — quota updates itself while agy runs.[/dim]",
-            highlight=False, soft_wrap=True,
-        )
-    elif hooks:
-        hook = hooks[0]
-        note = "" if hook["enabled"] else " [dim](disabled)[/dim]"
-        console.print(
-            f"\n[yellow]A status line is configured but does not route through "
-            f"agy-swap:[/yellow] \"{escape(hook['command'])}\"{note}\n"
-            f"  [dim]({escape(str(hook['path']))})[/dim]\n"
-            "  Quota reaches agy-swap only if that command forwards agy's JSON to it.\n"
-            "  To chain it explicitly:\n"
-            f"  [bold]agyswap statusline --setup --install --chain "
-            f"\"{escape(hook['command'])}\"[/bold]",
-            highlight=False, soft_wrap=True,
-        )
-    else:
-        console.print(
-            "\n[dim]No status-line hook configured — quota with no token and no network:\n"
-            "  run[/dim] [bold]agyswap statusline --setup --install[/bold] "
-            "[dim]and paste the printed statusLine block into settings.json[/dim]",
-            highlight=False, soft_wrap=True,
-        )
+    _print_statusline_hooks(console, getattr(args, "chain", "") or "")
 
     _file_only_hint()
 
@@ -989,7 +1017,10 @@ def main() -> None:
     p_setup.add_argument("--yes", "-y", action="store_true", help="do not ask for confirmation")
 
     p_doctor = sub.add_parser("doctor", help="diagnose token/keyring/quota on this machine")
-    p_doctor.add_argument("--chain", help="status-line command to chain, for the hint")
+    p_doctor.add_argument(
+        "--chain",
+        help="status-line command to chain in the setup hint, when no hook is configured",
+    )
 
     p_statusline = sub.add_parser("statusline", help="capture quota from agy's status line")
     p_statusline.add_argument("--setup", action="store_true", help="print setup instructions")

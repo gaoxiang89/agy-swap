@@ -19,6 +19,7 @@ from agyswap import cli, credentials, paths, statusline  # noqa: E402
 from agyswap.cli import _agy_executable, cmd_run, cmd_sync, platform_label  # noqa: E402
 from agyswap.switcher import AgySwitcher  # noqa: E402
 from agyswap.timeutil import iso_from_ts  # noqa: E402
+from rich.console import Console  # noqa: E402
 from tests.test_credentials import make_token  # noqa: E402
 
 
@@ -641,6 +642,80 @@ class HookStatusTest(unittest.TestCase):
     def test_disabled_hook_defaults_to_enabled_when_key_missing(self):
         self._write_settings(paths.GEMINI_DIR / "settings.json", {"command": "agy-statusline"})
         self.assertTrue(statusline.hook_status()[0]["enabled"])
+
+
+class DoctorStatuslineReportTest(unittest.TestCase):
+    """``agyswap doctor`` names every statusLine it finds, one per file."""
+
+    def setUp(self):
+        bootstrap.reset()
+        self.output = StringIO()
+        self.console = Console(
+            file=self.output, width=200, force_terminal=False, color_system=None
+        )
+
+    def _write_settings(self, path: Path, block) -> None:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(json.dumps({"statusLine": block}), encoding="utf-8")
+
+    def _render(self, chain: str = "") -> str:
+        cli._print_statusline_hooks(self.console, chain)
+        return self.output.getvalue()
+
+    def test_active_hook_names_command_and_settings_file(self):
+        self._write_settings(
+            paths.AGY_CLI_DIR / "settings.json",
+            {"command": "agy-statusline", "enabled": True},
+        )
+        text = self._render()
+        self.assertIn("Status-line hook active", text)
+        self.assertIn("agy-statusline", text)
+        self.assertIn(str(paths.AGY_CLI_DIR / "settings.json"), text)
+
+    def test_wired_but_disabled_is_not_called_foreign(self):
+        self._write_settings(
+            paths.AGY_CLI_DIR / "settings.json",
+            {"command": "agyswap statusline", "enabled": False},
+        )
+        text = self._render()
+        self.assertIn("wired to agy-swap but disabled", text)
+        self.assertNotIn("does not route", text)
+
+    def test_each_settings_file_gets_its_own_line(self):
+        self._write_settings(
+            paths.AGY_CLI_DIR / "settings.json",
+            {"command": "agy-statusline", "enabled": True},
+        )
+        self._write_settings(
+            paths.GEMINI_DIR / "settings.json",
+            {"command": "other-tool", "enabled": True},
+        )
+        text = self._render()
+        self.assertIn("Status-line hook active", text)
+        self.assertIn("does not route through agy-swap", text)
+        self.assertIn("other-tool", text)
+        self.assertIn(str(paths.GEMINI_DIR / "settings.json"), text)
+
+    def test_foreign_hook_suggests_chaining_it(self):
+        self._write_settings(
+            paths.AGY_CLI_DIR / "settings.json",
+            {"command": "agy-tps-statusline", "enabled": True},
+        )
+        text = self._render()
+        self.assertIn('--chain "agy-tps-statusline"', text)
+
+    def test_missing_hook_uses_doctor_chain_flag(self):
+        text = self._render("agy-tps-statusline")
+        self.assertIn("No status-line hook configured", text)
+        self.assertIn('--chain "agy-tps-statusline"', text)
+
+    def test_command_markup_is_printed_literally(self):
+        self._write_settings(
+            paths.AGY_CLI_DIR / "settings.json",
+            {"command": "[bold]oops", "enabled": True},
+        )
+        text = self._render()
+        self.assertIn("[bold]oops", text)
 
 
 class ConfigureStdioTest(unittest.TestCase):
